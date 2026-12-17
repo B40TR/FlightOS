@@ -1,0 +1,15 @@
+{
+  "cacheVersion": "flightos-shell-v0.1.0-mxqyr25c",
+  "assets": [
+    "./",
+    "./assets/index-aAH_HnFY.js",
+    "./assets/index-bVByPnBT.css",
+    "./assets/opfs-worker-DxGTv2Af.js",
+    "./icons/icon-180.png",
+    "./icons/icon-192.png",
+    "./icons/icon-512.png",
+    "./index.html",
+    "./manifest.webmanifest",
+    "./precache-manifest.json"
+  ]
+}
