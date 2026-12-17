@@ -23,11 +23,15 @@
   }
 
   // Session token supplied by FlightOS runtime via URL hash (#flightos_token=...)
+  // (or window.__FLIGHTOS_TOKEN__, set by the FlightOS sandbox loader)
   var sessionToken = '';
   try {
     var hash = String(global.location.hash || '');
     var m = hash.match(/flightos_token=([a-zA-Z0-9_-]+)/);
     if (m) sessionToken = m[1];
+    if (!sessionToken && typeof global.__FLIGHTOS_TOKEN__ === 'string' && /^[a-zA-Z0-9_-]+$/.test(global.__FLIGHTOS_TOKEN__)) {
+      sessionToken = global.__FLIGHTOS_TOKEN__;
+    }
   } catch (_) {
     sessionToken = '';
   }

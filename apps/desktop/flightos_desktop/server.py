@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import mimetypes
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -22,7 +24,53 @@ from .transfer import LocalTransferServer, generate_qr_svg, safe_resolve_under
 from .ui_html import render_dashboard_html
 
 
+MAX_JSON_BODY = 300 * 1024 * 1024  # game uploads arrive as base64 JSON
+
+
+def allowed_hosts(port: int) -> set[str]:
+    return {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+
+def check_request_origin(headers, method: str, path: str, port: int, api_token: str) -> str | None:
+    """Return None if the request may proceed, else a short reason for a 403.
+
+    Defends the dashboard API against other web pages in the user's browser:
+    - Host must be 127.0.0.1/localhost with our port (blocks DNS rebinding).
+    - Origin, when present, must be the dashboard itself (blocks cross-site POSTs).
+    - Sec-Fetch-Site, when present, must not be cross-site/same-site.
+    - Every POST and /api/state need the per-run token from the dashboard page,
+      and POSTs must be JSON (a cross-site form or no-cors fetch cannot set either).
+    """
+    host = (headers.get("Host") or "").strip().lower()
+    if host not in allowed_hosts(port):
+        return "Bad Host header"
+
+    origin = headers.get("Origin")
+    if origin is not None and origin not in {f"http://{h}" for h in allowed_hosts(port)}:
+        # Sandboxed game preview iframes send Origin: null for their own asset GETs.
+        if not (method == "GET" and origin == "null" and path.startswith("/api/game-preview/")):
+            return "Cross-origin request refused"
+
+    # Assets requested by the sandboxed (opaque-origin) game preview count as cross-site.
+    site = (headers.get("Sec-Fetch-Site") or "").lower()
+    is_preview_asset = method == "GET" and path.startswith("/api/game-preview/")
+    if site in {"cross-site", "same-site"} and not is_preview_asset:
+        return "Cross-site request refused"
+
+    needs_token = method != "GET" or path == "/api/state"
+    if needs_token:
+        given = headers.get("X-FlightOS-Token") or ""
+        if not given or not hmac.compare_digest(given, api_token):
+            return "Missing or wrong API token"
+    if method == "POST":
+        ctype = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return "POST body must be application/json"
+    return None
+
+
 def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, DownloadManager, LocalTransferServer]:
+    api_token = secrets.token_urlsafe(24)
     manager = DownloadManager(cfg)
     game_manager = DesktopGameManager(cfg)
     transfer = LocalTransferServer(
@@ -49,13 +97,39 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
 
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length") or "0")
+            if length > MAX_JSON_BODY:
+                raise ValueError("Request body too large")
             body = self.rfile.read(length) if length > 0 else b"{}"
-            return json.loads(body.decode("utf-8"))
+            data = json.loads(body.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            return data
+
+        def _refuse(self, method: str, path: str) -> bool:
+            reason = check_request_origin(self.headers, method, path, cfg.desktop_port, api_token)
+            if reason is None:
+                return False
+            raw = json.dumps({"error": reason}).encode("utf-8")
+            self.send_response(HTTPStatus.FORBIDDEN)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+            self.close_connection = True
+            return True
+
+        def end_headers(self) -> None:
+            # Only the dashboard itself may frame our pages (game preview); blocks clickjacking.
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            super().end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if self._refuse("GET", parsed.path):
+                return
             if parsed.path in {"/", "/index.html"}:
-                html_bytes = render_dashboard_html(cfg).encode("utf-8")
+                html_bytes = render_dashboard_html(cfg, api_token).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(html_bytes)))
@@ -64,7 +138,6 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                 return
 
             if parsed.path.startswith("/api/preview/"):
-                from urllib.parse import unquote
                 raw_name = unquote(parsed.path[len("/api/preview/"):])
                 target = safe_resolve_under(cfg.videos_dir, raw_name)
                 if not target:
@@ -109,7 +182,9 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Access-Control-Allow-Origin", "*")
+                if self.headers.get("Origin") == "null":
+                    # Only the sandboxed preview iframe (opaque origin) needs CORS here.
+                    self.send_header("Access-Control-Allow-Origin", "null")
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(raw)
@@ -177,6 +252,8 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
 
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
+            if self._refuse("POST", parsed.path):
+                return
             try:
                 data = self._read_json()
             except Exception as exc:
@@ -341,7 +418,15 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
 
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
+        def do_PUT(self) -> None:  # noqa: N802
+            self._refuse("PUT", urlparse(self.path).path) or self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
+
+        do_DELETE = do_PUT
+        do_PATCH = do_PUT
+        do_OPTIONS = do_PUT
+
     httpd = ThreadingHTTPServer((cfg.desktop_host, cfg.desktop_port), DesktopHandler)
+    httpd.api_token = api_token  # type: ignore[attr-defined]  # for tests
     return httpd, manager, transfer
 
 

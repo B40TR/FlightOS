@@ -336,6 +336,32 @@ export async function checkGameFileExists(
   }
 }
 
+export interface GameFileEntry {
+  path: string;
+  blob: File;
+}
+
+/** Reads every file of an installed game version from OPFS (File objects, not copied into memory). */
+export async function listGameFiles(gameId: string, installDir: string): Promise<GameFileEntry[]> {
+  const root = await navigator.storage.getDirectory();
+  const gamesDir = await root.getDirectoryHandle(GAMES_ROOT_DIR, { create: false });
+  const gameDir = await gamesDir.getDirectoryHandle(gameId, { create: false });
+  const verDir = await gameDir.getDirectoryHandle(installDir, { create: false });
+  const out: GameFileEntry[] = [];
+  async function walk(dir: FileSystemDirectoryHandle, prefix: string): Promise<void> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for await (const [name, handle] of (dir as any).entries() as AsyncIterable<[string, FileSystemHandle]>) {
+      if (handle.kind === 'directory') {
+        await walk(handle as FileSystemDirectoryHandle, `${prefix}${name}/`);
+      } else {
+        out.push({ path: `${prefix}${name}`, blob: await (handle as FileSystemFileHandle).getFile() });
+      }
+    }
+  }
+  await walk(verDir, '');
+  return out;
+}
+
 async function removeGameVersionDir(gameId: string, installDir: string): Promise<void> {
   const root = await navigator.storage.getDirectory();
   const gamesDir = await root.getDirectoryHandle(GAMES_ROOT_DIR, { create: false });

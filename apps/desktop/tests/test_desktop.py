@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from flightos_desktop.media import (
 )
 from flightos_desktop.transfer import (
     LocalTransferServer,
+    content_disposition,
     parse_byte_range,
     safe_resolve_under,
 )
@@ -165,6 +167,42 @@ class TestLocalTransferServer(unittest.TestCase):
                 self.assertEqual(ctx404.exception.code, 404)
             finally:
                 srv.stop()
+
+    def test_vietnamese_file_names_download(self) -> None:
+        # Regression: Đ/ạ/ư/ố in a name made http.server raise UnicodeEncodeError and drop the
+        # connection; à/ô arrived as mojibake. Names from YouTube are often Vietnamese.
+        names = ["Đường bay đêm - Tập 1.mp4", "Phim hoạt hình ư ố.mp4", "Café à ô.mp4"]
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "Videos"
+            sdir = Path(tmp) / "Subtitles"
+            vdir.mkdir()
+            sdir.mkdir()
+            for i, n in enumerate(names):
+                (vdir / n).write_bytes(bytes([i]) * 100)
+            srv = LocalTransferServer(vdir, sdir, port=0)
+            srv.start()
+            port = srv._httpd.server_address[1]  # type: ignore[union-attr]
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/?token={srv.token}") as resp:
+                    page = resp.read().decode("utf-8")
+                for i, n in enumerate(names):
+                    self.assertIn(n, page)
+                    url = f"http://127.0.0.1:{port}/download/{urllib.parse.quote(n)}?token={srv.token}"
+                    with urllib.request.urlopen(url) as resp:
+                        self.assertEqual(resp.read(), bytes([i]) * 100)
+                        disp = resp.headers.get("Content-Disposition")
+                    self.assertIn("filename*=UTF-8''" + urllib.parse.quote(n, safe=""), disp)
+                    disp.encode("ascii")  # header itself is pure ASCII
+            finally:
+                srv.stop()
+
+    def test_content_disposition_fallback(self) -> None:
+        self.assertEqual(
+            content_disposition("Đi đâu.mp4"),
+            "attachment; filename=\"Di dau.mp4\"; filename*=UTF-8''%C4%90i%20%C4%91%C3%A2u.mp4",
+        )
+        self.assertIn('filename="a_b.mp4"', content_disposition('a"b.mp4'))
+        self.assertIn('filename="download.mp4"', content_disposition("文字.mp4"))
 
 
 if __name__ == "__main__":

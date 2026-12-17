@@ -74,6 +74,18 @@ class TestDesktopGameManager(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gm.import_archive_bytes("evil.zip", buf.getvalue())
 
+    def test_dashboard_html_registers_game_listeners_only_once(self) -> None:
+        from flightos_desktop.ui_html import render_dashboard_html
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = default_config(Path(tmp))
+            html_out = render_dashboard_html(cfg, api_token="test-tok")
+            self.assertEqual(html_out.count("btn-import-game-folder').addEventListener"), 1)
+            self.assertEqual(html_out.count("btn-import-game-file').addEventListener"), 1)
+            self.assertEqual(html_out.count("game-file-input').addEventListener"), 1)
+            self.assertEqual(html_out.count("btn-export-games-usb').addEventListener"), 1)
+            self.assertIn("function bindOnce()", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

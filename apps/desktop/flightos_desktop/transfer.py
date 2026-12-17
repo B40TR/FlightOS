@@ -7,6 +7,7 @@ import re
 import secrets
 import socket
 import threading
+import unicodedata
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -57,6 +58,22 @@ def safe_resolve_under(base_dir: Path, requested_name: str) -> Path | None:
     if not candidate.is_file():
         return None
     return candidate
+
+
+def content_disposition(file_name: str) -> str:
+    """Build an attachment header that survives non-ASCII (e.g. Vietnamese) names.
+
+    http.server encodes header values as Latin-1, so a raw name with Đ/ạ/ư/ố raised
+    UnicodeEncodeError and dropped the connection, and Latin-1 letters like à/ô reached
+    Safari as mojibake. RFC 6266: an ASCII `filename` fallback plus `filename*` in UTF-8.
+    """
+    name = "".join(ch for ch in file_name if unicodedata.category(ch)[0] != "C")
+    ascii_name = unicodedata.normalize("NFKD", name.replace("Đ", "D").replace("đ", "d"))
+    ascii_name = ascii_name.encode("ascii", "ignore").decode("ascii")
+    ascii_name = re.sub(r'[^A-Za-z0-9 ._()\[\]-]', "_", ascii_name).strip()
+    if not ascii_name.rsplit(".", 1)[0].strip(" ._"):
+        ascii_name = "download" + Path(name).suffix.encode("ascii", "ignore").decode("ascii")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
 def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None:
@@ -307,8 +324,7 @@ class LocalTransferServer:
                 if status == HTTPStatus.PARTIAL_CONTENT:
                     self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
                 if download:
-                    safe_disp = file_path.name.replace('"', "")
-                    self.send_header("Content-Disposition", f'attachment; filename="{safe_disp}"')
+                    self.send_header("Content-Disposition", content_disposition(file_path.name))
                 self.end_headers()
 
                 transfer_id = f"{file_path.name}:{self.client_address[0]}"

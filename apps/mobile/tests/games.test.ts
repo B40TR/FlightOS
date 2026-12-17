@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { validateGameManifest } from '../src/games/game-installer';
-import { validateSdkMessage } from '../src/games/runtime';
+import { clampFabCoords, validateSdkMessage } from '../src/games/runtime';
 import { isSafeRelativePath } from '../src/games/zip-reader';
 
 describe('FlightOS Game Platform Security & Validation', () => {
@@ -51,5 +51,17 @@ describe('FlightOS Game Platform Security & Validation', () => {
     expect(validateSdkMessage({ ...good, token: 'wrong_token' }, token)).toBeNull();
     expect(validateSdkMessage({ ...good, protocol: 'evil-proto' }, token)).toBeNull();
     expect(validateSdkMessage(null, token)).toBeNull();
+  });
+
+  it('clamps floating control button inside safe viewport bounds for portrait and landscape', () => {
+    const insets = { top: 44, right: 12, bottom: 34, left: 12 };
+    // Portrait 390x844
+    expect(clampFabCoords(-50, -20, 390, 844, insets)).toEqual({ x: 12, y: 44 });
+    expect(clampFabCoords(500, 900, 390, 844, insets)).toEqual({ x: 334, y: 766 });
+    // Landscape 844x390
+    expect(clampFabCoords(900, 500, 844, 390, { top: 12, right: 44, bottom: 21, left: 44 })).toEqual({
+      x: 756,
+      y: 325,
+    });
   });
 });

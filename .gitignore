@@ -11,6 +11,7 @@ build/
 
 # Personal media & local data — NEVER commit
 FlightOS Media/
+FlightOS-Game-Developer-Kit.zip
 *.flightgame
 *.mp4
 *.m4v

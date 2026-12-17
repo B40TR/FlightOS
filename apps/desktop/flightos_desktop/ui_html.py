@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import html
+import json
 from .config import DesktopConfig
 
 
-def render_dashboard_html(cfg: DesktopConfig) -> str:
+def render_dashboard_html(cfg: DesktopConfig, api_token: str = "") -> str:
     media_root_esc = html.escape(str(cfg.media_root))
+    # Token is [A-Za-z0-9_-] only (secrets.token_urlsafe), safe inside a JS string.
+    api_token_js = json.dumps(api_token)
     return f"""<!doctype html>
 <html lang="vi">
 <head>
@@ -62,9 +65,9 @@ def render_dashboard_html(cfg: DesktopConfig) -> str:
       <span style="color:var(--amber);">✈</span>
       <span>FlightOS Desktop</span>
     </div>
-    <button class="nav-btn active" id="nav-paste" onclick="switchView('paste')">🔗 Dán link tải video</button>
-    <button class="nav-btn" id="nav-lib" onclick="switchView('library')">📱 Thư viện và gửi</button>
-    <button class="nav-btn" id="nav-games" onclick="switchView('games')">🎮 Quản lý Games</button>
+    <button class="nav-btn active" id="nav-paste" data-view="paste">🔗 Dán link tải video</button>
+    <button class="nav-btn" id="nav-lib" data-view="library">📱 Thư viện và gửi</button>
+    <button class="nav-btn" id="nav-games" data-view="games">🎮 Quản lý Games</button>
     <div style="flex:1"></div>
     <div class="card" style="padding:12px;gap:8px;">
       <div class="eyebrow">CÔNG CỤ</div>
@@ -135,6 +138,7 @@ def render_dashboard_html(cfg: DesktopConfig) -> str:
         </div>
       </div>
     </section>
+
     <!-- VIEW 3: QUẢN LÝ GAMES -->
     <section id="view-games" class="hidden" style="display:flex;flex-direction:column;gap:18px;">
       <div class="row" style="justify-content:space-between;">
@@ -150,7 +154,7 @@ def render_dashboard_html(cfg: DesktopConfig) -> str:
       <div class="card">
         <div class="eyebrow">NHẬP GAME MỚI HOẶC CẬP NHẬT</div>
         <div class="row">
-          <input id="game-folder-path" placeholder="Dán đường dẫn thư mục game trên Windows (vd: C:\...\example-game)" style="flex:1;min-width:260px;height:44px;border-radius:12px;border:1px solid var(--border);background:#0B0D12;color:var(--text);padding:0 12px;" />
+          <input id="game-folder-path" placeholder="Dán đường dẫn thư mục game trên Windows (vd: C:\\...\\example-game)" style="flex:1;min-width:260px;height:44px;border-radius:12px;border:1px solid var(--border);background:#0B0D12;color:var(--text);padding:0 12px;" />
           <button class="btn btn-amber" id="btn-import-game-folder">Nhập thư mục</button>
           <button class="btn" id="btn-import-game-file">Chọn tệp .flightgame / .zip / .html</button>
           <input type="file" id="game-file-input" class="hidden" accept=".flightgame,.zip,.html,.htm" />
@@ -169,7 +173,7 @@ def render_dashboard_html(cfg: DesktopConfig) -> str:
   <div class="card" style="max-width:920px;width:100%;height:82vh;">
     <div class="row" style="justify-content:space-between;">
       <strong id="game-preview-title">Xem thử game (Sandbox)</strong>
-      <button class="btn btn-sm" onclick="closeGamePreview()">Đóng</button>
+      <button class="btn btn-sm" id="btn-close-game-preview">Đóng</button>
     </div>
     <iframe id="game-preview-frame" sandbox="allow-scripts allow-pointer-lock" style="flex:1;width:100%;border:1px solid var(--border);border-radius:12px;background:#000;"></iframe>
   </div>
@@ -180,13 +184,14 @@ def render_dashboard_html(cfg: DesktopConfig) -> str:
   <div class="card" style="max-width:860px;width:100%;">
     <div class="row" style="justify-content:space-between;">
       <strong id="preview-title">Xem trước</strong>
-      <button class="btn btn-sm" onclick="closePreview()">Đóng</button>
+      <button class="btn btn-sm" id="btn-close-video-preview">Đóng</button>
     </div>
     <video id="preview-video" controls style="width:100%;max-height:70vh;background:#000;border-radius:12px;"></video>
   </div>
 </div>
 
 <script>
+const API_TOKEN = {api_token_js};
 let selectedQuality = '1080p';
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, m => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[m]));
 const fmtBytes = (b) => {{
@@ -195,6 +200,15 @@ const fmtBytes = (b) => {{
   while (v >= 1024 && i < u.length - 1) {{ v /= 1024; i++; }}
   return v.toFixed(v >= 100 ? 0 : 1) + ' ' + u[i];
 }};
+
+async function postJson(url, body) {{
+  const res = await fetch(url, {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json', 'X-FlightOS-Token': API_TOKEN }},
+    body: JSON.stringify(body || {{}})
+  }});
+  return res.json();
+}}
 
 function switchView(name) {{
   document.getElementById('view-paste').classList.toggle('hidden', name !== 'paste');
@@ -205,146 +219,6 @@ function switchView(name) {{
   document.getElementById('nav-games').classList.toggle('active', name === 'games');
 }}
 
-document.querySelectorAll('#quality-chips .chip').forEach(btn => {{
-  btn.addEventListener('click', () => {{
-    selectedQuality = btn.dataset.q;
-    document.querySelectorAll('#quality-chips .chip').forEach(b => b.classList.toggle('active', b === btn));
-  }});
-}});
-
-async function postJson(url, body) {{
-  const res = await fetch(url, {{ method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify(body || {{}}) }});
-  return res.json();
-}}
-
-document.getElementById('btn-start').addEventListener('click', async () => {{
-  const urls = document.getElementById('urls').value;
-  const mode = document.getElementById('mode').value;
-  const msg = document.getElementById('dl-msg');
-  const out = await postJson('/api/download', {{ urls, quality: selectedQuality, mode }});
-  if (out.error) {{
-    msg.textContent = 'Lỗi: ' + out.error;
-    msg.style.color = '#F87171';
-  }} else {{
-    msg.textContent = `Đã thêm ${{out.queued.length}} video vào hàng tải.`;
-    msg.style.color = '#6EE7A8';
-    document.getElementById('urls').value = '';
-    document.getElementById('btn-import-game-folder').addEventListener('click', async () => {{
-  const folderPath = document.getElementById('game-folder-path').value.trim();
-  const msg = document.getElementById('game-msg');
-  if (!folderPath) return;
-  const res = await postJson('/api/games/import-folder', {{ folderPath }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã đóng gói ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; document.getElementById('game-folder-path').value = ''; refresh(); }}
-}});
-document.getElementById('btn-import-game-file').addEventListener('click', () => {{
-  const inp = document.getElementById('game-file-input'); inp.value = ''; inp.click();
-}});
-document.getElementById('game-file-input').addEventListener('change', async (e) => {{
-  const f = e.target.files[0]; if (!f) return;
-  const msg = document.getElementById('game-msg');
-  msg.textContent = 'Đang xác thực và đóng gói...';
-  const buf = await f.arrayBuffer();
-  let binary = ''; const bytes = new Uint8Array(buf);
-  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  const res = await postJson('/api/games/import-upload', {{ fileName: f.name, contentBase64: btoa(binary) }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã nhập ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; refresh(); }}
-}});
-document.getElementById('btn-export-games-usb').addEventListener('click', async () => {{
-  const checked = Array.from(document.querySelectorAll('.game-chk:checked')).map(el => el.value);
-  if (!checked.length) {{ alert('Hãy chọn ít nhất 1 game trước.'); return; }}
-  const res = await postJson('/api/games/export-usb', {{ files: checked }});
-  alert(`Đã xuất ${{res.exported.length}} gói .flightgame sang:\\n${{res.exportsDir}}`);
-}});
-function openGamePreview(id, entry, name) {{
-  document.getElementById('game-preview-title').textContent = 'Xem thử (Sandbox): ' + name;
-  document.getElementById('game-preview-frame').src = `/api/game-preview/${{encodeURIComponent(id)}}/${{entry}}`;
-  document.getElementById('game-preview-modal').classList.remove('hidden');
-}}
-function closeGamePreview() {{
-  document.getElementById('game-preview-frame').src = 'about:blank';
-  document.getElementById('game-preview-modal').classList.add('hidden');
-}}
-async function editGameMeta(id, curName, curDesc, curOri) {{
-  const name = prompt('Tên game:', curName); if (name === null) return;
-  const description = prompt('Mô tả ngắn:', curDesc); if (description === null) return;
-  const orientation = prompt('Hướng màn hình (portrait / landscape / any):', curOri) || curOri;
-  const res = await postJson('/api/games/edit', {{ id, name, description, orientation }});
-  if (res.error) alert('Lỗi: ' + res.error); else refresh();
-}}
-async function deleteGame(id, name) {{
-  if (!confirm(`Xóa gói game "${{name}}" khỏi FlightOS Desktop?`)) return;
-  await postJson('/api/games/delete', {{ id }});
-  refresh();
-}}
-
-refresh();
-  }}
-}});
-
-document.getElementById('btn-transfer').addEventListener('click', async () => {{
-  await postJson('/api/transfer/toggle', {{}});
-  document.getElementById('btn-import-game-folder').addEventListener('click', async () => {{
-  const folderPath = document.getElementById('game-folder-path').value.trim();
-  const msg = document.getElementById('game-msg');
-  if (!folderPath) return;
-  const res = await postJson('/api/games/import-folder', {{ folderPath }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã đóng gói ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; document.getElementById('game-folder-path').value = ''; refresh(); }}
-}});
-document.getElementById('btn-import-game-file').addEventListener('click', () => {{
-  const inp = document.getElementById('game-file-input'); inp.value = ''; inp.click();
-}});
-document.getElementById('game-file-input').addEventListener('change', async (e) => {{
-  const f = e.target.files[0]; if (!f) return;
-  const msg = document.getElementById('game-msg');
-  msg.textContent = 'Đang xác thực và đóng gói...';
-  const buf = await f.arrayBuffer();
-  let binary = ''; const bytes = new Uint8Array(buf);
-  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  const res = await postJson('/api/games/import-upload', {{ fileName: f.name, contentBase64: btoa(binary) }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã nhập ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; refresh(); }}
-}});
-document.getElementById('btn-export-games-usb').addEventListener('click', async () => {{
-  const checked = Array.from(document.querySelectorAll('.game-chk:checked')).map(el => el.value);
-  if (!checked.length) {{ alert('Hãy chọn ít nhất 1 game trước.'); return; }}
-  const res = await postJson('/api/games/export-usb', {{ files: checked }});
-  alert(`Đã xuất ${{res.exported.length}} gói .flightgame sang:\\n${{res.exportsDir}}`);
-}});
-function openGamePreview(id, entry, name) {{
-  document.getElementById('game-preview-title').textContent = 'Xem thử (Sandbox): ' + name;
-  document.getElementById('game-preview-frame').src = `/api/game-preview/${{encodeURIComponent(id)}}/${{entry}}`;
-  document.getElementById('game-preview-modal').classList.remove('hidden');
-}}
-function closeGamePreview() {{
-  document.getElementById('game-preview-frame').src = 'about:blank';
-  document.getElementById('game-preview-modal').classList.add('hidden');
-}}
-async function editGameMeta(id, curName, curDesc, curOri) {{
-  const name = prompt('Tên game:', curName); if (name === null) return;
-  const description = prompt('Mô tả ngắn:', curDesc); if (description === null) return;
-  const orientation = prompt('Hướng màn hình (portrait / landscape / any):', curOri) || curOri;
-  const res = await postJson('/api/games/edit', {{ id, name, description, orientation }});
-  if (res.error) alert('Lỗi: ' + res.error); else refresh();
-}}
-async function deleteGame(id, name) {{
-  if (!confirm(`Xóa gói game "${{name}}" khỏi FlightOS Desktop?`)) return;
-  await postJson('/api/games/delete', {{ id }});
-  refresh();
-}}
-
-refresh();
-}});
-document.getElementById('btn-open-videos').addEventListener('click', () => postJson('/api/library/open-folder', {{ folder: 'videos' }}));
-document.getElementById('btn-export-usb').addEventListener('click', async () => {{
-  const checked = Array.from(document.querySelectorAll('.lib-chk:checked')).map(el => el.value);
-  if (!checked.length) {{ alert('Hãy chọn ít nhất 1 video trước.'); return; }}
-  const res = await postJson('/api/library/export-usb', {{ files: checked }});
-  alert(`Đã xuất ${{res.exported.length}} tệp sang thư mục USB:\\n${{res.exportsDir}}`);
-}});
-
 function openPreview(fileName) {{
   document.getElementById('preview-title').textContent = fileName;
   const v = document.getElementById('preview-video');
@@ -352,209 +226,46 @@ function openPreview(fileName) {{
   document.getElementById('preview-modal').classList.remove('hidden');
   v.play().catch(() => {{}});
 }}
+
 function closePreview() {{
   const v = document.getElementById('preview-video');
   v.pause(); v.removeAttribute('src'); v.load();
   document.getElementById('preview-modal').classList.add('hidden');
 }}
 
-async function cancelJob(id) {{ await postJson('/api/job/cancel', {{ id }}); document.getElementById('btn-import-game-folder').addEventListener('click', async () => {{
-  const folderPath = document.getElementById('game-folder-path').value.trim();
-  const msg = document.getElementById('game-msg');
-  if (!folderPath) return;
-  const res = await postJson('/api/games/import-folder', {{ folderPath }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã đóng gói ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; document.getElementById('game-folder-path').value = ''; refresh(); }}
-}});
-document.getElementById('btn-import-game-file').addEventListener('click', () => {{
-  const inp = document.getElementById('game-file-input'); inp.value = ''; inp.click();
-}});
-document.getElementById('game-file-input').addEventListener('change', async (e) => {{
-  const f = e.target.files[0]; if (!f) return;
-  const msg = document.getElementById('game-msg');
-  msg.textContent = 'Đang xác thực và đóng gói...';
-  const buf = await f.arrayBuffer();
-  let binary = ''; const bytes = new Uint8Array(buf);
-  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  const res = await postJson('/api/games/import-upload', {{ fileName: f.name, contentBase64: btoa(binary) }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã nhập ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; refresh(); }}
-}});
-document.getElementById('btn-export-games-usb').addEventListener('click', async () => {{
-  const checked = Array.from(document.querySelectorAll('.game-chk:checked')).map(el => el.value);
-  if (!checked.length) {{ alert('Hãy chọn ít nhất 1 game trước.'); return; }}
-  const res = await postJson('/api/games/export-usb', {{ files: checked }});
-  alert(`Đã xuất ${{res.exported.length}} gói .flightgame sang:\\n${{res.exportsDir}}`);
-}});
 function openGamePreview(id, entry, name) {{
   document.getElementById('game-preview-title').textContent = 'Xem thử (Sandbox): ' + name;
   document.getElementById('game-preview-frame').src = `/api/game-preview/${{encodeURIComponent(id)}}/${{entry}}`;
   document.getElementById('game-preview-modal').classList.remove('hidden');
 }}
+
 function closeGamePreview() {{
   document.getElementById('game-preview-frame').src = 'about:blank';
   document.getElementById('game-preview-modal').classList.add('hidden');
 }}
-async function editGameMeta(id, curName, curDesc, curOri) {{
-  const name = prompt('Tên game:', curName); if (name === null) return;
-  const description = prompt('Mô tả ngắn:', curDesc); if (description === null) return;
-  const orientation = prompt('Hướng màn hình (portrait / landscape / any):', curOri) || curOri;
-  const res = await postJson('/api/games/edit', {{ id, name, description, orientation }});
-  if (res.error) alert('Lỗi: ' + res.error); else refresh();
-}}
-async function deleteGame(id, name) {{
-  if (!confirm(`Xóa gói game "${{name}}" khỏi FlightOS Desktop?`)) return;
-  await postJson('/api/games/delete', {{ id }});
+
+async function cancelJob(id) {{
+  await postJson('/api/job/cancel', {{ id }});
   refresh();
 }}
 
-refresh(); }}
-async function retryJob(id) {{ await postJson('/api/job/retry', {{ id }}); document.getElementById('btn-import-game-folder').addEventListener('click', async () => {{
-  const folderPath = document.getElementById('game-folder-path').value.trim();
-  const msg = document.getElementById('game-msg');
-  if (!folderPath) return;
-  const res = await postJson('/api/games/import-folder', {{ folderPath }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã đóng gói ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; document.getElementById('game-folder-path').value = ''; refresh(); }}
-}});
-document.getElementById('btn-import-game-file').addEventListener('click', () => {{
-  const inp = document.getElementById('game-file-input'); inp.value = ''; inp.click();
-}});
-document.getElementById('game-file-input').addEventListener('change', async (e) => {{
-  const f = e.target.files[0]; if (!f) return;
-  const msg = document.getElementById('game-msg');
-  msg.textContent = 'Đang xác thực và đóng gói...';
-  const buf = await f.arrayBuffer();
-  let binary = ''; const bytes = new Uint8Array(buf);
-  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  const res = await postJson('/api/games/import-upload', {{ fileName: f.name, contentBase64: btoa(binary) }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã nhập ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; refresh(); }}
-}});
-document.getElementById('btn-export-games-usb').addEventListener('click', async () => {{
-  const checked = Array.from(document.querySelectorAll('.game-chk:checked')).map(el => el.value);
-  if (!checked.length) {{ alert('Hãy chọn ít nhất 1 game trước.'); return; }}
-  const res = await postJson('/api/games/export-usb', {{ files: checked }});
-  alert(`Đã xuất ${{res.exported.length}} gói .flightgame sang:\\n${{res.exportsDir}}`);
-}});
-function openGamePreview(id, entry, name) {{
-  document.getElementById('game-preview-title').textContent = 'Xem thử (Sandbox): ' + name;
-  document.getElementById('game-preview-frame').src = `/api/game-preview/${{encodeURIComponent(id)}}/${{entry}}`;
-  document.getElementById('game-preview-modal').classList.remove('hidden');
-}}
-function closeGamePreview() {{
-  document.getElementById('game-preview-frame').src = 'about:blank';
-  document.getElementById('game-preview-modal').classList.add('hidden');
-}}
-async function editGameMeta(id, curName, curDesc, curOri) {{
-  const name = prompt('Tên game:', curName); if (name === null) return;
-  const description = prompt('Mô tả ngắn:', curDesc); if (description === null) return;
-  const orientation = prompt('Hướng màn hình (portrait / landscape / any):', curOri) || curOri;
-  const res = await postJson('/api/games/edit', {{ id, name, description, orientation }});
-  if (res.error) alert('Lỗi: ' + res.error); else refresh();
-}}
-async function deleteGame(id, name) {{
-  if (!confirm(`Xóa gói game "${{name}}" khỏi FlightOS Desktop?`)) return;
-  await postJson('/api/games/delete', {{ id }});
+async function retryJob(id) {{
+  await postJson('/api/job/retry', {{ id }});
   refresh();
 }}
 
-refresh(); }}
 async function prepareFile(name) {{
   const res = await postJson('/api/library/prepare', {{ fileName: name, mode: document.getElementById('mode').value }});
   alert(res.error ? ('Lỗi: ' + res.error) : (`${{res.action}}: ${{res.reason}}\\nTệp: ${{res.outputFile}}`));
-  document.getElementById('btn-import-game-folder').addEventListener('click', async () => {{
-  const folderPath = document.getElementById('game-folder-path').value.trim();
-  const msg = document.getElementById('game-msg');
-  if (!folderPath) return;
-  const res = await postJson('/api/games/import-folder', {{ folderPath }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã đóng gói ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; document.getElementById('game-folder-path').value = ''; refresh(); }}
-}});
-document.getElementById('btn-import-game-file').addEventListener('click', () => {{
-  const inp = document.getElementById('game-file-input'); inp.value = ''; inp.click();
-}});
-document.getElementById('game-file-input').addEventListener('change', async (e) => {{
-  const f = e.target.files[0]; if (!f) return;
-  const msg = document.getElementById('game-msg');
-  msg.textContent = 'Đang xác thực và đóng gói...';
-  const buf = await f.arrayBuffer();
-  let binary = ''; const bytes = new Uint8Array(buf);
-  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  const res = await postJson('/api/games/import-upload', {{ fileName: f.name, contentBase64: btoa(binary) }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã nhập ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; refresh(); }}
-}});
-document.getElementById('btn-export-games-usb').addEventListener('click', async () => {{
-  const checked = Array.from(document.querySelectorAll('.game-chk:checked')).map(el => el.value);
-  if (!checked.length) {{ alert('Hãy chọn ít nhất 1 game trước.'); return; }}
-  const res = await postJson('/api/games/export-usb', {{ files: checked }});
-  alert(`Đã xuất ${{res.exported.length}} gói .flightgame sang:\\n${{res.exportsDir}}`);
-}});
-function openGamePreview(id, entry, name) {{
-  document.getElementById('game-preview-title').textContent = 'Xem thử (Sandbox): ' + name;
-  document.getElementById('game-preview-frame').src = `/api/game-preview/${{encodeURIComponent(id)}}/${{entry}}`;
-  document.getElementById('game-preview-modal').classList.remove('hidden');
-}}
-function closeGamePreview() {{
-  document.getElementById('game-preview-frame').src = 'about:blank';
-  document.getElementById('game-preview-modal').classList.add('hidden');
-}}
-async function editGameMeta(id, curName, curDesc, curOri) {{
-  const name = prompt('Tên game:', curName); if (name === null) return;
-  const description = prompt('Mô tả ngắn:', curDesc); if (description === null) return;
-  const orientation = prompt('Hướng màn hình (portrait / landscape / any):', curOri) || curOri;
-  const res = await postJson('/api/games/edit', {{ id, name, description, orientation }});
-  if (res.error) alert('Lỗi: ' + res.error); else refresh();
-}}
-async function deleteGame(id, name) {{
-  if (!confirm(`Xóa gói game "${{name}}" khỏi FlightOS Desktop?`)) return;
-  await postJson('/api/games/delete', {{ id }});
   refresh();
 }}
 
-refresh();
-}}
 async function deleteFile(name) {{
   if (!confirm(`Xóa vĩnh viễn "${{name}}" khỏi FlightOS Media/Videos?`)) return;
   await postJson('/api/library/delete', {{ fileName: name }});
-  document.getElementById('btn-import-game-folder').addEventListener('click', async () => {{
-  const folderPath = document.getElementById('game-folder-path').value.trim();
-  const msg = document.getElementById('game-msg');
-  if (!folderPath) return;
-  const res = await postJson('/api/games/import-folder', {{ folderPath }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã đóng gói ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; document.getElementById('game-folder-path').value = ''; refresh(); }}
-}});
-document.getElementById('btn-import-game-file').addEventListener('click', () => {{
-  const inp = document.getElementById('game-file-input'); inp.value = ''; inp.click();
-}});
-document.getElementById('game-file-input').addEventListener('change', async (e) => {{
-  const f = e.target.files[0]; if (!f) return;
-  const msg = document.getElementById('game-msg');
-  msg.textContent = 'Đang xác thực và đóng gói...';
-  const buf = await f.arrayBuffer();
-  let binary = ''; const bytes = new Uint8Array(buf);
-  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  const res = await postJson('/api/games/import-upload', {{ fileName: f.name, contentBase64: btoa(binary) }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã nhập ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; refresh(); }}
-}});
-document.getElementById('btn-export-games-usb').addEventListener('click', async () => {{
-  const checked = Array.from(document.querySelectorAll('.game-chk:checked')).map(el => el.value);
-  if (!checked.length) {{ alert('Hãy chọn ít nhất 1 game trước.'); return; }}
-  const res = await postJson('/api/games/export-usb', {{ files: checked }});
-  alert(`Đã xuất ${{res.exported.length}} gói .flightgame sang:\\n${{res.exportsDir}}`);
-}});
-function openGamePreview(id, entry, name) {{
-  document.getElementById('game-preview-title').textContent = 'Xem thử (Sandbox): ' + name;
-  document.getElementById('game-preview-frame').src = `/api/game-preview/${{encodeURIComponent(id)}}/${{entry}}`;
-  document.getElementById('game-preview-modal').classList.remove('hidden');
+  refresh();
 }}
-function closeGamePreview() {{
-  document.getElementById('game-preview-frame').src = 'about:blank';
-  document.getElementById('game-preview-modal').classList.add('hidden');
-}}
+
 async function editGameMeta(id, curName, curDesc, curOri) {{
   const name = prompt('Tên game:', curName); if (name === null) return;
   const description = prompt('Mô tả ngắn:', curDesc); if (description === null) return;
@@ -562,13 +273,11 @@ async function editGameMeta(id, curName, curDesc, curOri) {{
   const res = await postJson('/api/games/edit', {{ id, name, description, orientation }});
   if (res.error) alert('Lỗi: ' + res.error); else refresh();
 }}
+
 async function deleteGame(id, name) {{
   if (!confirm(`Xóa gói game "${{name}}" khỏi FlightOS Desktop?`)) return;
   await postJson('/api/games/delete', {{ id }});
   refresh();
-}}
-
-refresh();
 }}
 
 const STATUS_VI = {{
@@ -582,20 +291,17 @@ const STATUS_VI = {{
 
 async function refresh() {{
   try {{
-    const state = await (await fetch('/api/state')).json();
+    const state = await (await fetch('/api/state', {{ headers: {{ 'X-FlightOS-Token': API_TOKEN }} }})).json();
 
-    // Dependencies
     document.getElementById('deps-box').innerHTML = Object.values(state.deps).map(d =>
       `<span class="pill ${{d.available ? 'pill-ok' : 'pill-bad'}}">${{esc(d.name)}}</span>`
     ).join('');
 
-    // Sidebar queue summary
     const activeJobs = state.jobs.filter(j => j.status === 'downloading' || j.status === 'preparing' || j.status === 'queued');
     const avgPct = activeJobs.length ? activeJobs.reduce((a, b) => a + b.percent, 0) / activeJobs.length : 0;
     document.getElementById('side-queue-text').textContent = activeJobs.length ? `${{activeJobs.length}} video đang xử lý` : 'Hàng tải trống';
     document.getElementById('side-queue-bar').style.width = `${{avgPct.toFixed(0)}}%`;
 
-    // Jobs list
     document.getElementById('jobs-list').innerHTML = state.jobs.length ? state.jobs.map(j => {{
       const [stLabel, stColor] = STATUS_VI[j.status] || [j.status, '#A3A8B5'];
       return `
@@ -613,15 +319,14 @@ async function refresh() {{
               ${{j.prep_result ? ' · ' + esc(j.prep_result) : ''}}
             </span>
             <div class="row">
-              ${{(j.status === 'downloading' || j.status === 'queued') ? `<button class="btn btn-sm btn-danger" onclick="cancelJob('${{esc(j.id)}}')">Hủy</button>` : ''}}
-              ${{(j.status === 'failed' || j.status === 'cancelled') ? `<button class="btn btn-sm" onclick="retryJob('${{esc(j.id)}}')">Thử lại</button>` : ''}}
+              ${{(j.status === 'downloading' || j.status === 'queued') ? `<button class="btn btn-sm btn-danger" data-action="cancel-job" data-id="${{esc(j.id)}}">Hủy</button>` : ''}}
+              ${{(j.status === 'failed' || j.status === 'cancelled') ? `<button class="btn btn-sm" data-action="retry-job" data-id="${{esc(j.id)}}">Thử lại</button>` : ''}}
             </div>
           </div>
           ${{j.error ? `<div style="color:#F87171;font-size:12px;">${{esc(j.error)}}</div>` : ''}}
         </div>`;
     }}).join('') : '<div class="muted">Chưa có video nào trong hàng tải.</div>';
 
-    // Library
     const totalSize = state.library.reduce((s, v) => s + (v.sizeBytes || 0), 0);
     document.getElementById('lib-summary').textContent = `${{state.library.length}} video · Tổng ${{fmtBytes(totalSize)}}`;
     const prevChecked = new Set(Array.from(document.querySelectorAll('.lib-chk:checked')).map(el => el.value));
@@ -634,14 +339,13 @@ async function refresh() {{
         </div>
         <span class="pill">${{esc(v.transferState)}}</span>
         <div class="row">
-          <button class="btn btn-sm" onclick="openPreview('${{esc(v.fileName).replace(/'/g, "\\\\'")}}')">Xem thử</button>
-          <button class="btn btn-sm" onclick="prepareFile('${{esc(v.fileName).replace(/'/g, "\\\\'")}}')">Kiểm tra</button>
-          <button class="btn btn-sm btn-danger" onclick="deleteFile('${{esc(v.fileName).replace(/'/g, "\\\\'")}}')">Xóa</button>
+          <button class="btn btn-sm" data-action="preview-video" data-file="${{esc(v.fileName)}}">Xem thử</button>
+          <button class="btn btn-sm" data-action="prepare-video" data-file="${{esc(v.fileName)}}">Kiểm tra</button>
+          <button class="btn btn-sm btn-danger" data-action="delete-video" data-file="${{esc(v.fileName)}}">Xóa</button>
         </div>
       </div>
     `).join('') : '<div class="card"><div class="muted">Chưa có video nào trong FlightOS Media/Videos.</div></div>';
 
-    // Games list
     const prevG = new Set(Array.from(document.querySelectorAll('.game-chk:checked')).map(el => el.value));
     const games = state.games || [];
     document.getElementById('games-list').innerHTML = games.length ? games.map(g => `
@@ -653,14 +357,13 @@ async function refresh() {{
         </div>
         <span class="pill">${{esc(g.transferState)}}</span>
         <div class="row">
-          <button class="btn btn-sm" onclick="openGamePreview('${{esc(g.id)}}','${{esc(g.entry)}}','${{esc(g.name).replace(/'/g, "\\\\'")}}')">Xem thử</button>
-          <button class="btn btn-sm" onclick="editGameMeta('${{esc(g.id)}}','${{esc(g.name).replace(/'/g, "\\\\'")}}','${{esc(g.description).replace(/'/g, "\\\\'")}}','${{esc(g.orientation)}}')">Sửa</button>
-          <button class="btn btn-sm btn-danger" onclick="deleteGame('${{esc(g.id)}}','${{esc(g.name).replace(/'/g, "\\\\'")}}')">Xóa</button>
+          <button class="btn btn-sm" data-action="preview-game" data-id="${{esc(g.id)}}" data-entry="${{esc(g.entry)}}" data-name="${{esc(g.name)}}">Xem thử</button>
+          <button class="btn btn-sm" data-action="edit-game" data-id="${{esc(g.id)}}" data-name="${{esc(g.name)}}" data-desc="${{esc(g.description)}}" data-ori="${{esc(g.orientation)}}">Sửa</button>
+          <button class="btn btn-sm btn-danger" data-action="delete-game" data-id="${{esc(g.id)}}" data-name="${{esc(g.name)}}">Xóa</button>
         </div>
       </div>
     `).join('') : '<div class="card"><div class="muted">Chưa có game nào được nhập. Dùng ô bên trên để nhập Demo A / Demo B hoặc game do AI tạo.</div></div>';
 
-    // QR Transfer
     const tBtn = document.getElementById('btn-transfer');
     const qrBox = document.getElementById('qr-container');
     tBtn.textContent = state.transfer.running ? 'Tắt máy chủ Wi-Fi' : 'Bật máy chủ Wi-Fi';
@@ -676,56 +379,103 @@ async function refresh() {{
   }} catch (e) {{ console.error(e); }}
 }}
 
-document.getElementById('btn-import-game-folder').addEventListener('click', async () => {{
-  const folderPath = document.getElementById('game-folder-path').value.trim();
-  const msg = document.getElementById('game-msg');
-  if (!folderPath) return;
-  const res = await postJson('/api/games/import-folder', {{ folderPath }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã đóng gói ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; document.getElementById('game-folder-path').value = ''; refresh(); }}
-}});
-document.getElementById('btn-import-game-file').addEventListener('click', () => {{
-  const inp = document.getElementById('game-file-input'); inp.value = ''; inp.click();
-}});
-document.getElementById('game-file-input').addEventListener('change', async (e) => {{
-  const f = e.target.files[0]; if (!f) return;
-  const msg = document.getElementById('game-msg');
-  msg.textContent = 'Đang xác thực và đóng gói...';
-  const buf = await f.arrayBuffer();
-  let binary = ''; const bytes = new Uint8Array(buf);
-  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  const res = await postJson('/api/games/import-upload', {{ fileName: f.name, contentBase64: btoa(binary) }});
-  if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
-  else {{ msg.textContent = `Đã nhập ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; refresh(); }}
-}});
-document.getElementById('btn-export-games-usb').addEventListener('click', async () => {{
-  const checked = Array.from(document.querySelectorAll('.game-chk:checked')).map(el => el.value);
-  if (!checked.length) {{ alert('Hãy chọn ít nhất 1 game trước.'); return; }}
-  const res = await postJson('/api/games/export-usb', {{ files: checked }});
-  alert(`Đã xuất ${{res.exported.length}} gói .flightgame sang:\\n${{res.exportsDir}}`);
-}});
-function openGamePreview(id, entry, name) {{
-  document.getElementById('game-preview-title').textContent = 'Xem thử (Sandbox): ' + name;
-  document.getElementById('game-preview-frame').src = `/api/game-preview/${{encodeURIComponent(id)}}/${{entry}}`;
-  document.getElementById('game-preview-modal').classList.remove('hidden');
-}}
-function closeGamePreview() {{
-  document.getElementById('game-preview-frame').src = 'about:blank';
-  document.getElementById('game-preview-modal').classList.add('hidden');
-}}
-async function editGameMeta(id, curName, curDesc, curOri) {{
-  const name = prompt('Tên game:', curName); if (name === null) return;
-  const description = prompt('Mô tả ngắn:', curDesc); if (description === null) return;
-  const orientation = prompt('Hướng màn hình (portrait / landscape / any):', curOri) || curOri;
-  const res = await postJson('/api/games/edit', {{ id, name, description, orientation }});
-  if (res.error) alert('Lỗi: ' + res.error); else refresh();
-}}
-async function deleteGame(id, name) {{
-  if (!confirm(`Xóa gói game "${{name}}" khỏi FlightOS Desktop?`)) return;
-  await postJson('/api/games/delete', {{ id }});
-  refresh();
+// Register all static & delegated event listeners ONCE
+function bindOnce() {{
+  document.querySelectorAll('.nav-btn[data-view]').forEach(btn => {{
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  }});
+
+  document.getElementById('quality-chips').addEventListener('click', (e) => {{
+    const btn = e.target.closest('.chip[data-q]');
+    if (!btn) return;
+    selectedQuality = btn.dataset.q;
+    document.querySelectorAll('#quality-chips .chip').forEach(b => b.classList.toggle('active', b === btn));
+  }});
+
+  document.getElementById('btn-start').addEventListener('click', async () => {{
+    const urls = document.getElementById('urls').value;
+    const mode = document.getElementById('mode').value;
+    const msg = document.getElementById('dl-msg');
+    const out = await postJson('/api/download', {{ urls, quality: selectedQuality, mode }});
+    if (out.error) {{
+      msg.textContent = 'Lỗi: ' + out.error;
+      msg.style.color = '#F87171';
+    }} else {{
+      msg.textContent = `Đã thêm ${{out.queued.length}} video vào hàng tải.`;
+      msg.style.color = '#6EE7A8';
+      document.getElementById('urls').value = '';
+      refresh();
+    }}
+  }});
+
+  document.getElementById('btn-transfer').addEventListener('click', async () => {{
+    await postJson('/api/transfer/toggle', {{}});
+    refresh();
+  }});
+
+  document.getElementById('btn-open-videos').addEventListener('click', () => postJson('/api/library/open-folder', {{ folder: 'videos' }}));
+
+  document.getElementById('btn-export-usb').addEventListener('click', async () => {{
+    const checked = Array.from(document.querySelectorAll('.lib-chk:checked')).map(el => el.value);
+    if (!checked.length) {{ alert('Hãy chọn ít nhất 1 video trước.'); return; }}
+    const res = await postJson('/api/library/export-usb', {{ files: checked }});
+    alert(`Đã xuất ${{res.exported.length}} tệp sang thư mục USB:\\n${{res.exportsDir}}`);
+  }});
+
+  document.getElementById('btn-import-game-folder').addEventListener('click', async () => {{
+    const folderPath = document.getElementById('game-folder-path').value.trim();
+    const msg = document.getElementById('game-msg');
+    if (!folderPath) return;
+    const res = await postJson('/api/games/import-folder', {{ folderPath }});
+    if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
+    else {{ msg.textContent = `Đã đóng gói ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; document.getElementById('game-folder-path').value = ''; refresh(); }}
+  }});
+
+  document.getElementById('btn-import-game-file').addEventListener('click', () => {{
+    const inp = document.getElementById('game-file-input');
+    inp.value = '';
+    inp.click();
+  }});
+
+  document.getElementById('game-file-input').addEventListener('change', async (e) => {{
+    const f = e.target.files[0]; if (!f) return;
+    const msg = document.getElementById('game-msg');
+    msg.textContent = 'Đang xác thực và đóng gói...';
+    const buf = await f.arrayBuffer();
+    let binary = ''; const bytes = new Uint8Array(buf);
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    const res = await postJson('/api/games/import-upload', {{ fileName: f.name, contentBase64: btoa(binary) }});
+    if (res.error) {{ msg.textContent = 'Lỗi: ' + res.error; msg.style.color = '#F87171'; }}
+    else {{ msg.textContent = `Đã nhập ${{res.game.name}} (${{res.game.packageFile}})`; msg.style.color = '#6EE7A8'; refresh(); }}
+  }});
+
+  document.getElementById('btn-export-games-usb').addEventListener('click', async () => {{
+    const checked = Array.from(document.querySelectorAll('.game-chk:checked')).map(el => el.value);
+    if (!checked.length) {{ alert('Hãy chọn ít nhất 1 game trước.'); return; }}
+    const res = await postJson('/api/games/export-usb', {{ files: checked }});
+    alert(`Đã xuất ${{res.exported.length}} gói .flightgame sang:\\n${{res.exportsDir}}`);
+  }});
+
+  document.getElementById('btn-close-game-preview').addEventListener('click', closeGamePreview);
+  document.getElementById('btn-close-video-preview').addEventListener('click', closePreview);
+
+  // Event delegation for dynamically rendered list buttons (jobs, library, games)
+  document.addEventListener('click', (e) => {{
+    const btn = e.target.closest('button[data-action]');
+    if (!btn) return;
+    const act = btn.dataset.action;
+    if (act === 'cancel-job') cancelJob(btn.dataset.id);
+    else if (act === 'retry-job') retryJob(btn.dataset.id);
+    else if (act === 'preview-video') openPreview(btn.dataset.file);
+    else if (act === 'prepare-video') prepareFile(btn.dataset.file);
+    else if (act === 'delete-video') deleteFile(btn.dataset.file);
+    else if (act === 'preview-game') openGamePreview(btn.dataset.id, btn.dataset.entry, btn.dataset.name);
+    else if (act === 'edit-game') editGameMeta(btn.dataset.id, btn.dataset.name, btn.dataset.desc, btn.dataset.ori);
+    else if (act === 'delete-game') deleteGame(btn.dataset.id, btn.dataset.name);
+  }});
 }}
 
+bindOnce();
 refresh();
 setInterval(refresh, 2500);
 </script>
