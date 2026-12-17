@@ -1,5 +1,5 @@
 {
-  "cacheVersion": "flightos-shell-v0.1.0-mxqz3fdc",
+  "cacheVersion": "flightos-shell-v0.1.0-mxqzi1ft",
   "assets": [
     "./",
     "./assets/be-vietnam-pro-latin-400-normal-PpnXBOrz.woff2",
@@ -26,8 +26,9 @@
     "./assets/be-vietnam-pro-vietnamese-700-normal-Csr0PCuG.woff2",
     "./assets/be-vietnam-pro-vietnamese-800-normal-CA0HL1e4.woff",
     "./assets/be-vietnam-pro-vietnamese-800-normal-D4LFh2W4.woff2",
-    "./assets/index-Cp1S3smF.js",
-    "./assets/index-ImVKGw4t.css",
+    "./assets/game-opfs-worker-BJnKfehC.js",
+    "./assets/index-CTtCY20t.js",
+    "./assets/index-SfeT63OW.css",
     "./assets/jetbrains-mono-cyrillic-500-normal-DJqRU3vO.woff",
     "./assets/jetbrains-mono-cyrillic-500-normal-DmUKJPL_.woff2",
     "./assets/jetbrains-mono-cyrillic-700-normal-BWTpRfYl.woff2",
