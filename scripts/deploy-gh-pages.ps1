@@ -18,7 +18,10 @@ $tmpDir = Join-Path $env:TEMP ("flightos-gh-pages-" + [guid]::NewGuid().ToString
 New-Item -ItemType Directory -Path $tmpDir | Out-Null
 try {
   # Clone existing gh-pages branch so we push fast-forward commits without force-pushing
-  git clone --branch gh-pages --single-branch $originUrl $tmpDir 2>&1 | Out-Null
+  $prevPref = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  git clone --quiet --branch gh-pages --single-branch $originUrl $tmpDir
+  if ($LASTEXITCODE -ne 0) { throw "Failed to clone gh-pages branch" }
   Push-Location $tmpDir
   Get-ChildItem -Force $tmpDir | Where-Object { $_.Name -ne ".git" } | Remove-Item -Recurse -Force
   Copy-Item -Recurse -Force (Join-Path $distDir "*") $tmpDir
@@ -27,14 +30,15 @@ try {
   git add -A
   $status = git status --porcelain
   if ($status) {
-    git commit -m "Deploy FlightOS Mobile to GitHub Pages" | Out-Null
-    git push origin gh-pages
+    git commit --quiet -m "Deploy FlightOS Mobile to GitHub Pages"
+    git push --quiet origin gh-pages
     if ($LASTEXITCODE -ne 0) { throw "Failed to push gh-pages branch" }
     Write-Output "Successfully pushed fast-forward update to gh-pages branch."
   } else {
     Write-Output "No changes to deploy."
   }
   Pop-Location
+  $ErrorActionPreference = $prevPref
 } finally {
   Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
 }
