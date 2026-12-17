@@ -11,6 +11,7 @@ build/
 
 # Personal media & local data — NEVER commit
 FlightOS Media/
+*.flightgame
 *.mp4
 *.m4v
 *.mov

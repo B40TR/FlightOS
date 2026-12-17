@@ -1,9 +1,11 @@
-import type { VideoRecord } from '../types';
+import type { GameSaveRecord, InstalledGameRecord, VideoRecord } from '../types';
 
 const DB_NAME = 'flightos-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2; // Non-destructive upgrade: preserves 'videos' & 'kv', adds 'games' & 'game_saves'
 const STORE_VIDEOS = 'videos';
 const STORE_KV = 'kv';
+const STORE_GAMES = 'games';
+const STORE_GAME_SAVES = 'game_saves';
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -21,6 +23,14 @@ function openDB(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_KV)) {
         db.createObjectStore(STORE_KV, { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains(STORE_GAMES)) {
+        const gStore = db.createObjectStore(STORE_GAMES, { keyPath: 'id' });
+        gStore.createIndex('lastPlayedAt', 'lastPlayedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_GAME_SAVES)) {
+        const sStore = db.createObjectStore(STORE_GAME_SAVES, { keyPath: 'key' });
+        sStore.createIndex('gameId', 'gameId', { unique: false });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -187,6 +197,138 @@ export async function getKV<T>(key: string): Promise<T | null> {
         resolve(row ? row.value : null);
       };
       req.onerror = () => reject(req.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/* ==================== GAMES & SAVES STORES ==================== */
+
+export async function saveGameRecord(record: InstalledGameRecord): Promise<void> {
+  const db = await openDB();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_GAMES, 'readwrite');
+      tx.objectStore(STORE_GAMES).put(record);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function getGameRecord(id: string): Promise<InstalledGameRecord | null> {
+  const db = await openDB();
+  try {
+    return await new Promise<InstalledGameRecord | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_GAMES, 'readonly');
+      const req = tx.objectStore(STORE_GAMES).get(id);
+      req.onsuccess = () => resolve((req.result as InstalledGameRecord | undefined) ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function listGameRecords(): Promise<InstalledGameRecord[]> {
+  const db = await openDB();
+  try {
+    const records = await new Promise<InstalledGameRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_GAMES, 'readonly');
+      const req = tx.objectStore(STORE_GAMES).getAll();
+      req.onsuccess = () => resolve((req.result as InstalledGameRecord[]) ?? []);
+      req.onerror = () => reject(req.error);
+    });
+    return records.sort((a, b) => (b.lastPlayedAt ?? b.installedAt) - (a.lastPlayedAt ?? a.installedAt));
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteGameRecord(id: string): Promise<void> {
+  const db = await openDB();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_GAMES, 'readwrite');
+      tx.objectStore(STORE_GAMES).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function putGameSave(save: GameSaveRecord): Promise<void> {
+  const db = await openDB();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_GAME_SAVES, 'readwrite');
+      tx.objectStore(STORE_GAME_SAVES).put(save);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function getGameSave(gameId: string, slot: string): Promise<GameSaveRecord | null> {
+  const db = await openDB();
+  try {
+    return await new Promise<GameSaveRecord | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_GAME_SAVES, 'readonly');
+      const req = tx.objectStore(STORE_GAME_SAVES).get(`${gameId}::${slot}`);
+      req.onsuccess = () => resolve((req.result as GameSaveRecord | undefined) ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function listGameSaves(gameId: string): Promise<GameSaveRecord[]> {
+  const db = await openDB();
+  try {
+    return await new Promise<GameSaveRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_GAME_SAVES, 'readonly');
+      const idx = tx.objectStore(STORE_GAME_SAVES).index('gameId');
+      const req = idx.getAll(IDBKeyRange.only(gameId));
+      req.onsuccess = () => resolve((req.result as GameSaveRecord[]) ?? []);
+      req.onerror = () => reject(req.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteGameSave(gameId: string, slot: string): Promise<void> {
+  const db = await openDB();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_GAME_SAVES, 'readwrite');
+      tx.objectStore(STORE_GAME_SAVES).delete(`${gameId}::${slot}`);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteAllGameSaves(gameId: string): Promise<void> {
+  const existing = await listGameSaves(gameId);
+  const db = await openDB();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_GAME_SAVES, 'readwrite');
+      const store = tx.objectStore(STORE_GAME_SAVES);
+      for (const s of existing) store.delete(s.key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
     });
   } finally {
     db.close();

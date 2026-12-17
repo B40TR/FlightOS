@@ -875,6 +875,114 @@ body.player-expanded-lock {
   color: var(--video);
 }
 
+/* Games Library & Sandboxed Game Runtime */
+.game-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.game-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.game-cover {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+  overflow: hidden;
+  background: linear-gradient(135deg, #2B1E10 0%, #151922 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--games);
+}
+
+.game-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.game-ori-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: rgba(11, 13, 18, 0.8);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.gr-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: #000;
+}
+
+.gr-iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #000;
+}
+
+.gr-hud-pill {
+  position: fixed;
+  top: calc(10px + env(safe-area-inset-top));
+  right: calc(12px + env(safe-area-inset-right));
+  z-index: 1005;
+  display: flex;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 99px;
+  background: rgba(11, 13, 18, 0.78);
+  border: 1px solid rgba(255, 179, 71, 0.35);
+}
+
+.gr-hud-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 6px 10px;
+  border-radius: 99px;
+  cursor: pointer;
+}
+
+.gr-hud-exit {
+  background: var(--games);
+  color: #0B0D12;
+}
+
+.gr-rotate-banner {
+  position: fixed;
+  inset: 0;
+  z-index: 1004;
+  background: rgba(11, 13, 18, 0.94);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-align: center;
+  padding: 24px;
+}
+
 .hidden {
   display: none !important;
 }

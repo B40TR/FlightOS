@@ -103,9 +103,16 @@ def generate_qr_svg(data: str) -> str:
 
 
 class LocalTransferServer:
-    def __init__(self, videos_dir: Path, subtitles_dir: Path, port: int = 8766) -> None:
+    def __init__(
+        self,
+        videos_dir: Path,
+        subtitles_dir: Path,
+        port: int = 8766,
+        games_packages_dir: Path | None = None,
+    ) -> None:
         self.videos_dir = videos_dir.resolve()
         self.subtitles_dir = subtitles_dir.resolve()
+        self.games_packages_dir = games_packages_dir.resolve() if games_packages_dir else None
         self.port = port
         self.token = secrets.token_urlsafe(12)
         self._httpd: ThreadingHTTPServer | None = None
@@ -171,6 +178,14 @@ class LocalTransferServer:
                         return
                     self._serve_file_with_ranges(target, download=True)
                     return
+                if parsed.path.startswith("/download-game/") and parent.games_packages_dir:
+                    raw_name = unquote(parsed.path[len("/download-game/") :])
+                    target = safe_resolve_under(parent.games_packages_dir, raw_name)
+                    if not target:
+                        self.send_error(HTTPStatus.NOT_FOUND, "Game package not found")
+                        return
+                    self._serve_file_with_ranges(target, download=True)
+                    return
                 self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
             def _serve_index(self) -> None:
@@ -194,28 +209,60 @@ class LocalTransferServer:
                         </div>
                         """
                     )
-                body_items = "\n".join(rows) if rows else '<p class="muted">No videos in FlightOS Media/Videos yet.</p>'
+                body_items = "\n".join(rows) if rows else '<p class="muted">Chưa có video nào trong FlightOS Media/Videos.</p>'
+
+                game_rows = []
+                if parent.games_packages_dir and parent.games_packages_dir.exists():
+                    game_files = sorted(
+                        [p for p in parent.games_packages_dir.glob("*.flightgame") if p.is_file()],
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    for gf in game_files:
+                        size_kb = gf.stat().st_size / 1024
+                        size_lbl = f"{size_kb/1024:.1f} MB" if size_kb >= 1024 else f"{size_kb:.0f} KB"
+                        ghref = f"/download-game/{quote(gf.name)}?token={quote(parent.token)}"
+                        game_rows.append(
+                            f"""
+                            <div class="item">
+                              <div class="meta">
+                                <div class="name">{html.escape(gf.name)}</div>
+                                <div class="sub">{size_lbl} · Gói game FlightOS (.flightgame)</div>
+                              </div>
+                              <a class="btn" style="background:#FFB347" href="{ghref}" download>Tải game</a>
+                            </div>
+                            """
+                        )
+                games_section = (
+                    f'<h2 style="font-size:1rem;margin:20px 0 8px;color:#FFB347;">Games (.flightgame)</h2>'
+                    + "\n".join(game_rows)
+                    if game_rows
+                    else ""
+                )
+
                 page = f"""<!doctype html>
-<html lang="en">
+<html lang="vi">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>FlightOS Local Wi-Fi Transfer</title>
 <style>
-  body {{ margin:0; padding:18px; background:#000; color:#f0f6fc; font-family:-apple-system,BlinkMacSystemFont,sans-serif; }}
+  body {{ margin:0; padding:18px; background:#0B0D12; color:#F2EFE8; font-family:-apple-system,BlinkMacSystemFont,sans-serif; }}
   h1 {{ font-size:1.2rem; margin:0 0 6px; }}
-  .muted {{ color:#8b949e; font-size:0.86rem; margin:0 0 16px; }}
-  .item {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px; background:#0d1117; border:1px solid #262c36; border-radius:10px; margin-bottom:10px; }}
+  .muted {{ color:#A3A8B5; font-size:0.86rem; margin:0 0 16px; }}
+  .item {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px; background:#151922; border:1px solid #262C39; border-radius:12px; margin-bottom:10px; }}
   .meta {{ min-width:0; flex:1; }}
   .name {{ font-weight:600; font-size:0.9rem; word-break:break-word; }}
-  .sub {{ font-size:0.78rem; color:#8b949e; margin-top:3px; }}
-  .btn {{ background:#38bdf8; color:#020617; text-decoration:none; font-weight:700; padding:9px 14px; border-radius:9px; font-size:0.85rem; white-space:nowrap; }}
+  .sub {{ font-size:0.78rem; color:#A3A8B5; margin-top:3px; }}
+  .btn {{ background:#6FC3FF; color:#0B0D12; text-decoration:none; font-weight:700; padding:9px 14px; border-radius:10px; font-size:0.85rem; white-space:nowrap; }}
 </style>
 </head>
 <body>
-  <h1>FlightOS Local Wi-Fi Transfer</h1>
-  <p class="muted">Tap Download to save videos into iPhone Files (Downloads), then import them into FlightOS Mobile.</p>
+  <h1>FlightOS — Chuyển qua Wi-Fi</h1>
+  <p class="muted">Tải tệp vào ứng dụng Tệp (Tải về) trên iPhone, sau đó mở FlightOS Mobile để nhập Video hoặc cài đặt Game offline.</p>
+  <h2 style="font-size:1rem;margin:12px 0 8px;color:#6FC3FF;">Video</h2>
   {body_items}
+  {games_section}
 </body>
 </html>"""
                 encoded = page.encode("utf-8")

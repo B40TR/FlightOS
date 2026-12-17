@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://b40tr.github.io/FlightOS/schemas/game-manifest-v1.json",
+  "title": "FlightOS Game Manifest (v1)",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "id",
+    "name",
+    "version",
+    "description",
+    "entry",
+    "orientation",
+    "engine",
+    "offline",
+    "sdkVersion",
+    "saveVersion",
+    "recommendedFPS"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,47}$",
+      "description": "Stable lowercase slug unique to this game."
+    },
+    "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?$"
+    },
+    "description": { "type": "string", "maxLength": 400 },
+    "entry": {
+      "type": "string",
+      "description": "Relative path to entry HTML file (usually index.html)."
+    },
+    "icon": { "type": "string", "description": "Optional relative path to square icon image." },
+    "cover": { "type": "string", "description": "Optional relative path to 16:9 cover image." },
+    "orientation": { "type": "string", "enum": ["portrait", "landscape", "any"] },
+    "engine": {
+      "type": "string",
+      "enum": ["canvas2d", "webgl", "threejs", "phaser", "pixijs", "html", "wasm", "other"]
+    },
+    "offline": { "type": "boolean", "const": true },
+    "sdkVersion": { "type": "integer", "const": 1 },
+    "saveVersion": { "type": "integer", "minimum": 1 },
+    "recommendedFPS": { "type": "integer", "minimum": 15, "maximum": 60 },
+    "author": { "type": "string", "maxLength": 80 },
+    "genre": { "type": "string", "maxLength": 40 },
+    "capabilities": {
+      "type": "object",
+      "properties": {
+        "webgl": { "type": "boolean" },
+        "audio": { "type": "boolean" },
+        "wasm": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "metadata": { "type": "object" }
+  },
+  "additionalProperties": true
+}

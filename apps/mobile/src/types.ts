@@ -102,3 +102,53 @@ export interface PlaybackMetrics {
   seekTestStatus: DiagnosticStatus;
   lastSuccessfulPlaybackAt: number | null;
 }
+
+export type GameOrientation = 'portrait' | 'landscape' | 'any';
+
+export interface GameManifest {
+  schemaVersion: 1;
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  entry: string;
+  icon?: string;
+  cover?: string;
+  orientation: GameOrientation;
+  engine: string;
+  offline: true;
+  sdkVersion: 1;
+  saveVersion: number;
+  recommendedFPS: number;
+  author?: string;
+  genre?: string;
+  capabilities?: { webgl?: boolean; audio?: boolean; wasm?: boolean };
+}
+
+export interface InstalledGameRecord {
+  id: string;
+  manifest: GameManifest;
+  installDir: string; // versioned subdir under flightos-games/<id>/<installDir>
+  installState: 'Installing' | 'Ready' | 'Failed';
+  totalBytes: number;
+  fileCount: number;
+  iconDataUrl?: string;
+  coverDataUrl?: string;
+  installedAt: number;
+  updatedAt: number;
+  lastPlayedAt: number | null;
+  playtimeSec: number;
+  favorite?: boolean;
+  achievements?: string[];
+  runtimeVerifiedAt?: number | null;
+}
+
+export interface GameSaveRecord {
+  key: string; // `${gameId}::${slot}`
+  gameId: string;
+  slot: string;
+  saveVersion: number;
+  savedAt: number;
+  sizeBytes: number;
+  data: unknown;
+}

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+  <title>Demo A — Canvas 2D Probe</title>
+  <style>
+    html,body{margin:0;height:100%;background:#0B0D12;color:#F2EFE8;font-family:-apple-system,sans-serif;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none;}
+    canvas{display:block;width:100vw;height:100dvh;}
+    .hud{position:fixed;top:calc(12px + env(safe-area-inset-top));left:12px;display:flex;gap:8px;flex-wrap:wrap;z-index:2;}
+    .pill{background:rgba(21,25,34,.85);border:1px solid #262C39;border-radius:10px;padding:6px 10px;font-size:12px;font-weight:700;}
+    button.pill{color:#0B0D12;background:#FFB347;border-color:#FFB347;cursor:pointer;}
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <div class="pill" id="score">Score: 0</div>
+    <div class="pill" id="status">Init...</div>
+    <button class="pill" id="btn-save">Save</button>
+    <button class="pill" id="btn-load">Load</button>
+  </div>
+  <canvas id="c"></canvas>
+  <script src="./flightos-sdk.js"></script>
+  <script>
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+    const scoreEl = document.getElementById('score');
+    const statusEl = document.getElementById('status');
+
+    const starImg = new Image();
+    starImg.src = './assets/star.png';
+    const blipAudio = new Audio('./assets/blip.wav');
+
+    let paused = false;
+    let state = { score: 0, x: 180, y: 240, vx: 2.4, vy: 1.9 };
+
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(window.innerWidth * dpr);
+      canvas.height = Math.floor(window.innerHeight * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    function updateHud(msg) {
+      scoreEl.textContent = 'Score: ' + state.score;
+      if (msg) statusEl.textContent = msg;
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+      const dx = e.clientX - state.x;
+      const dy = e.clientY - state.y;
+      if (Math.hypot(dx, dy) < 64) {
+        state.score += 1;
+        state.vx = (Math.random() > 0.5 ? 1 : -1) * (2 + Math.random() * 2.5);
+        state.vy = (Math.random() > 0.5 ? 1 : -1) * (2 + Math.random() * 2.5);
+        blipAudio.currentTime = 0;
+        blipAudio.play().catch(() => {});
+        updateHud('Hit!');
+        FlightOS.save('auto', state).catch(() => {});
+      }
+    });
+
+    document.getElementById('btn-save').addEventListener('click', async () => {
+      await FlightOS.save('auto', state);
+      updateHud('Saved');
+    });
+    document.getElementById('btn-load').addEventListener('click', async () => {
+      const loaded = await FlightOS.load('auto');
+      if (loaded && typeof loaded.score === 'number') {
+        state = Object.assign(state, loaded);
+        updateHud('Loaded');
+      } else {
+        updateHud('No save');
+      }
+    });
+
+    FlightOS.onPause(() => {
+      paused = true;
+      updateHud('Paused');
+      FlightOS.save('auto', state).catch(() => {});
+    });
+    FlightOS.onResume(() => {
+      paused = false;
+      updateHud('Running');
+    });
+
+    let last = 0;
+    function loop(ts) {
+      requestAnimationFrame(loop);
+      if (paused || ts - last < 30) return;
+      last = ts;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      state.x += state.vx;
+      state.y += state.vy;
+      if (state.x < 32 || state.x > w - 32) state.vx *= -1;
+      if (state.y < 80 || state.y > h - 32) state.vy *= -1;
+
+      ctx.fillStyle = '#0B0D12';
+      ctx.fillRect(0, 0, w, h);
+      if (starImg.complete && starImg.naturalWidth > 0) {
+        ctx.drawImage(starImg, state.x - 28, state.y - 28, 56, 56);
+      } else {
+        ctx.fillStyle = '#FFB347';
+        ctx.beginPath();
+        ctx.arc(state.x, state.y, 26, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    (async () => {
+      await FlightOS.ready();
+      const prev = await FlightOS.load('auto');
+      if (prev && typeof prev.score === 'number') state = Object.assign(state, prev);
+      updateHud('Ready');
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>

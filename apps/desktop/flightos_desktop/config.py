@@ -14,6 +14,8 @@ class DesktopConfig:
     subtitles_dir: Path
     metadata_dir: Path
     exports_dir: Path
+    games_packages_dir: Path
+    games_extracted_dir: Path
     desktop_host: str = "127.0.0.1"
     desktop_port: int = 8765
     transfer_port: int = 8766
@@ -37,6 +39,8 @@ def default_config(media_root: Path | None = None) -> DesktopConfig:
         subtitles_dir=root / "Subtitles",
         metadata_dir=root / "Metadata",
         exports_dir=root / "Exports",
+        games_packages_dir=root / "Games" / "Packages",
+        games_extracted_dir=root / "Games" / "Extracted",
     )
     ensure_media_dirs(cfg)
     return cfg
@@ -50,5 +54,7 @@ def ensure_media_dirs(cfg: DesktopConfig) -> None:
         cfg.subtitles_dir,
         cfg.metadata_dir,
         cfg.exports_dir,
+        cfg.games_packages_dir,
+        cfg.games_extracted_dir,
     ):
         d.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "demo-canvas2d",
+  "name": "Demo A — Canvas 2D Probe",
+  "version": "1.0.0",
+  "description": "Technical validation demo: Canvas 2D, touch, local PNG, local WAV audio, save/load, pause/resume.",
+  "entry": "index.html",
+  "icon": "icon.png",
+  "cover": "cover.png",
+  "orientation": "portrait",
+  "engine": "canvas2d",
+  "offline": true,
+  "sdkVersion": 1,
+  "saveVersion": 1,
+  "recommendedFPS": 30,
+  "author": "FlightOS Kit",
+  "genre": "Tech Demo"
+}

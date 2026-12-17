@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import os
 import shutil
 import subprocess
@@ -9,11 +11,12 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .config import DesktopConfig, default_config
 from .deps import detect_dependencies
 from .downloader import DownloadManager
+from .games import DesktopGameManager
 from .media import decide_preparation, execute_preparation, probe_media
 from .transfer import LocalTransferServer, generate_qr_svg, safe_resolve_under
 from .ui_html import render_dashboard_html
@@ -21,7 +24,13 @@ from .ui_html import render_dashboard_html
 
 def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, DownloadManager, LocalTransferServer]:
     manager = DownloadManager(cfg)
-    transfer = LocalTransferServer(cfg.videos_dir, cfg.subtitles_dir, port=cfg.transfer_port)
+    game_manager = DesktopGameManager(cfg)
+    transfer = LocalTransferServer(
+        cfg.videos_dir,
+        cfg.subtitles_dir,
+        port=cfg.transfer_port,
+        games_packages_dir=cfg.games_packages_dir,
+    )
 
     class DesktopHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -78,6 +87,34 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                             break
                 return
 
+            if parsed.path.startswith("/api/game-preview/"):
+                rest = unquote(parsed.path[len("/api/game-preview/") :])
+                parts = rest.split("/", 1)
+                if len(parts) != 2:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Invalid game preview path")
+                    return
+                gid, rel = parts[0], parts[1]
+                target = game_manager.resolve_preview_file(gid, rel)
+                if not target:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Game asset not found")
+                    return
+                ctype, _ = mimetypes.guess_type(str(target))
+                if target.suffix.lower() == ".wasm":
+                    ctype = "application/wasm"
+                elif target.suffix.lower() in {".js", ".mjs"}:
+                    ctype = "application/javascript; charset=utf-8"
+                elif not ctype:
+                    ctype = "application/octet-stream"
+                raw = target.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             if parsed.path == "/api/state":
                 deps = detect_dependencies()
                 active_names = {t["file"] for t in transfer.active_transfers.values()}
@@ -110,12 +147,22 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                     )
 
                 transfer_url = transfer.get_connection_url() if transfer.running else None
+                games_list = game_manager.list_games()
+                for g in games_list:
+                    pkg_name = g["packageFile"]
+                    if pkg_name in active_names:
+                        g["transferState"] = "Đang gửi"
+                    elif pkg_name in transfer.completed_files:
+                        g["transferState"] = "Đã gửi qua Wi-Fi (chờ cài trên iPhone)"
+                    else:
+                        g["transferState"] = "Sẵn sàng gửi"
                 self._send_json(
                     {
                         "mediaRoot": str(cfg.media_root),
                         "deps": {k: vars(v) for k, v in deps.items()},
                         "jobs": manager.list_jobs(),
                         "library": videos,
+                        "games": games_list,
                         "transfer": {
                             "running": transfer.running,
                             "url": transfer_url,
@@ -242,6 +289,54 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                     return
                 src.unlink(missing_ok=True)
                 self._send_json({"ok": True})
+                return
+
+            if parsed.path == "/api/games/import-folder":
+                folder = Path(str(data.get("folderPath") or "").strip())
+                try:
+                    info = game_manager.import_folder(folder)
+                    self._send_json({"ok": True, "game": info})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if parsed.path == "/api/games/import-upload":
+                filename = str(data.get("fileName") or "")
+                b64 = str(data.get("contentBase64") or "")
+                try:
+                    raw = base64.b64decode(b64)
+                    info = game_manager.import_archive_bytes(filename, raw)
+                    self._send_json({"ok": True, "game": info})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if parsed.path == "/api/games/edit":
+                gid = str(data.get("id") or "")
+                try:
+                    updated = game_manager.update_metadata(gid, data)
+                    self._send_json({"ok": True, "game": updated})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if parsed.path == "/api/games/delete":
+                gid = str(data.get("id") or "")
+                ok = game_manager.delete_game(gid)
+                self._send_json({"ok": ok})
+                return
+
+            if parsed.path == "/api/games/export-usb":
+                pkg_files = data.get("files") or []
+                exported: list[str] = []
+                for name in pkg_files:
+                    src = safe_resolve_under(cfg.games_packages_dir, str(name))
+                    if not src:
+                        continue
+                    dest = cfg.exports_dir / src.name
+                    shutil.copy2(src, dest)
+                    exported.append(src.name)
+                self._send_json({"exported": exported, "exportsDir": str(cfg.exports_dir)})
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "demo-webgl",
+  "name": "Demo B — WebGL 3D Probe",
+  "version": "1.0.0",
+  "description": "Technical validation demo: WebGL 3D cube, external ES module, local PNG texture, touch camera orbit, save/load.",
+  "entry": "index.html",
+  "icon": "icon.png",
+  "cover": "cover.png",
+  "orientation": "landscape",
+  "engine": "webgl",
+  "offline": true,
+  "sdkVersion": 1,
+  "saveVersion": 1,
+  "recommendedFPS": 30,
+  "author": "FlightOS Kit",
+  "genre": "Tech Demo",
+  "capabilities": {
+    "webgl": true,
+    "audio": false,
+    "wasm": false
+  }
+}

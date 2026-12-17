@@ -7,11 +7,21 @@ import '@fontsource/jetbrains-mono/700.css';
 import './styles.css';
 
 import { runDiagnosticsProbe, type ProbeSnapshot } from './diagnostics/probe';
+import {
+  installGamePackage,
+  uninstallGame,
+  verifyInstalledGames,
+} from './games/game-installer';
+import { FlightGameRuntime } from './games/runtime';
 import { FlightVideoPlayer } from './player/video-player';
 import {
   deleteVideoRecord,
   getKV,
+  listGameRecords,
+  listGameSaves,
   listVideoRecords,
+  putGameSave,
+  saveGameRecord,
   saveVideoRecord,
   setKV,
   updatePlaybackProgress,
@@ -30,6 +40,7 @@ import {
   type AppSettings,
   type DiagnosticStatus,
   type FlightConfig,
+  type InstalledGameRecord,
   type PlaybackMetrics,
   type VideoRecord,
 } from './types';
@@ -78,9 +89,20 @@ let flightViewSpeed = 1;
 let settings: AppSettings = { ...DEFAULT_SETTINGS };
 let flightConfig: FlightConfig = defaultFlightConfig();
 let videos: VideoRecord[] = [];
+let games: InstalledGameRecord[] = [];
+let gameSearchQuery = '';
+let gameFilterFavOnly = false;
+let gameReadiness = { total: 0, verifiedFiles: 0, runtimeVerified: 0, incomplete: 0, totalBytes: 0 };
+let gameInstallProgress: { active: boolean; text: string; percent: number } = {
+  active: false,
+  text: '',
+  percent: 0,
+};
+let currentGameInstallAbort: AbortController | null = null;
 let lastProbe: ProbeSnapshot | null = null;
 let verifiedOpfsCount = 0;
 let currentImportAbort: AbortController | null = null;
+let gameRuntime: FlightGameRuntime;
 let importStatus: {
   active: boolean;
   fileName: string;
@@ -708,6 +730,16 @@ function renderOfflineReadinessTab(): string {
       ${checkRow(cacheOk, Boolean(p?.sw.registered), cacheOk ? `App đã lưu trong máy (${p?.sw.cachedCount}/${p?.sw.expectedCount || p?.sw.cachedCount})` : 'Bộ đệm ứng dụng chưa đầy đủ', 'Tự động kiểm tra (Service Worker + Cache Storage)')}
       ${checkRow(storageOk, false, storageOk ? `OPFS & IndexedDB sẵn sàng (${p?.opfs.preferredMode})` : 'Lỗi bộ nhớ cục bộ', 'Tự động kiểm tra')}
       ${checkRow(videosOk, ready.length === 0, `Video đọc được: ${verifiedOpfsCount}/${ready.length}`, incompleteCount > 0 ? `Cảnh báo: ${incompleteCount} lần nhập chưa hoàn tất` : 'Tự động kiểm tra OPFS')}
+      ${checkRow(
+        gameReadiness.total === 0 || gameReadiness.verifiedFiles === gameReadiness.total,
+        gameReadiness.total > 0 && gameReadiness.runtimeVerified < gameReadiness.total,
+        gameReadiness.total === 0
+          ? 'Games đã cài: 0 (chưa cài game)'
+          : `Games: ${gameReadiness.verifiedFiles}/${gameReadiness.total} tệp OPFS · ${gameReadiness.runtimeVerified}/${gameReadiness.total} đã chạy thử`,
+        gameReadiness.total > 0
+          ? `Tổng dung lượng game: ${formatBytes(gameReadiness.totalBytes)}${gameReadiness.incomplete > 0 ? ` · ${gameReadiness.incomplete} cài dở` : ''}`
+          : 'Nhập .flightgame ở chế độ Games'
+      )}
       <div class="list-row">
         <div style="color:${airplaneConfirmed ? 'var(--ok)' : 'var(--games)'}">${ICONS.plane}</div>
         <div style="flex:1;">
@@ -916,43 +948,166 @@ function renderFlightClockTab(): string {
 
 function renderGamesHomeOrLibrary(): string {
   const fc = computeFlightStatus(flightConfig);
+  const readyGames = games.filter((g) => g.installState === 'Ready');
+  const totalGameBytes = readyGames.reduce((s, g) => s + (g.totalBytes || 0), 0);
+  const totalPlaySec = readyGames.reduce((s, g) => s + (g.playtimeSec || 0), 0);
+  const recentGame = readyGames.find((g) => g.lastPlayedAt);
+
+  const q = gameSearchQuery.trim().toLowerCase();
+  const filteredGames = readyGames.filter((g) => {
+    if (gameFilterFavOnly && !g.favorite) return false;
+    if (q) {
+      const hay = `${g.manifest.name} ${g.manifest.id} ${g.manifest.genre || ''} ${g.manifest.description || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const oriLabel = (ori: string) => (ori === 'landscape' ? 'Ngang' : ori === 'portrait' ? 'Dọc' : 'Tự do');
+
+  const boardingCard =
+    gamesTab === 'home'
+      ? `
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="eyebrow-muted">KHỞI HÀNH</div>
+              <div class="mono" style="font-size:28px;font-weight:800;">${escapeHtml(flightConfig.fromAirport || '---')}</div>
+            </div>
+            <div style="text-align:center;color:var(--games);">
+              ${ICONS.plane}
+              <div class="muted" style="font-size:11px;">ước tính offline</div>
+            </div>
+            <div style="text-align:right;">
+              <div class="eyebrow-muted">ĐẾN</div>
+              <div class="mono" style="font-size:28px;font-weight:800;">${escapeHtml(flightConfig.toAirport || '---')}</div>
+            </div>
+          </div>
+          <div style="border-top:2px dashed var(--border);"></div>
+          <div class="row" style="align-items:flex-end;">
+            <div>
+              <div class="eyebrow-muted">CÒN LẠI</div>
+              <div class="mono" style="font-size:32px;font-weight:700;color:var(--games);">${formatHoursMinutes(fc.remainingMinutes)}</div>
+            </div>
+            <div class="muted">Đã bay ${formatHoursMinutes(fc.elapsedMinutes)}</div>
+          </div>
+          <div class="progress-track"><div class="progress-fill-games" style="width:${fc.progressPercent.toFixed(1)}%"></div></div>
+        </div>
+      `
+      : '';
+
+  const continueCard =
+    gamesTab === 'home' && recentGame
+      ? `
+        <div class="eyebrow-muted">CHƠI GẦN ĐÂY</div>
+        <div class="card" style="padding:12px;">
+          <div class="row">
+            <div style="flex:1;min-width:0;">
+              <div style="font-weight:700;font-size:15px;">${escapeHtml(recentGame.manifest.name)}</div>
+              <div class="muted">v${escapeHtml(recentGame.manifest.version)} · ${oriLabel(recentGame.manifest.orientation)} · Đã chơi ${formatVietnameseDuration(recentGame.playtimeSec)}</div>
+            </div>
+            <button type="button" class="btn btn-games btn-sm" data-launch-game="${escapeHtml(recentGame.id)}">Play</button>
+          </div>
+        </div>
+      `
+      : '';
+
+  const installBox = gameInstallProgress.active
+    ? `
+      <div class="card">
+        <div class="row">
+          <strong style="font-size:13px;">${escapeHtml(gameInstallProgress.text)}</strong>
+          <button type="button" class="btn btn-sm btn-danger" id="btn-cancel-game-install">Hủy</button>
+        </div>
+        <div class="progress-track"><div class="progress-fill-games" style="width:${gameInstallProgress.percent}%"></div></div>
+      </div>
+    `
+    : '';
+
+  const gamesContent =
+    filteredGames.length === 0
+      ? `
+        <div class="card" style="align-items:center;text-align:center;padding:24px 16px;">
+          <div style="color:var(--games);">${ICONS.gamepadTab}</div>
+          <div style="font-size:16px;font-weight:700;">${readyGames.length === 0 ? 'Chưa có game offline nào được cài đặt' : 'Không tìm thấy game phù hợp'}</div>
+          <div class="muted">
+            ${
+              readyGames.length === 0
+                ? 'Nhập tệp <strong>.flightgame</strong>, <strong>.zip</strong> hoặc <strong>.html</strong> từ Tệp để cài đặt và chơi hoàn toàn offline trong môi trường sandbox.'
+                : 'Thử xóa từ khóa tìm kiếm hoặc tắt bộ lọc yêu thích.'
+            }
+          </div>
+          <button type="button" class="btn btn-games" id="btn-import-game-empty">Nhập game (.flightgame / .zip)</button>
+        </div>
+      `
+      : `
+        <div class="game-grid">
+          ${filteredGames
+            .map(
+              (g) => `
+              <div class="game-card">
+                <div class="game-cover">
+                  ${
+                    g.coverDataUrl || g.iconDataUrl
+                      ? `<img src="${g.coverDataUrl || g.iconDataUrl}" alt="" loading="lazy" />`
+                      : ICONS.gamepadTab
+                  }
+                  <span class="game-ori-badge">${oriLabel(g.manifest.orientation)}</span>
+                </div>
+                <div style="flex:1;">
+                  <div style="font-size:14px;font-weight:700;line-height:1.3;">${escapeHtml(g.manifest.name)}</div>
+                  <div class="muted" style="font-size:11px;">
+                    v${escapeHtml(g.manifest.version)} · ${formatBytes(g.totalBytes)}
+                    ${g.manifest.genre ? ` · ${escapeHtml(g.manifest.genre)}` : ''}
+                  </div>
+                </div>
+                <button type="button" class="btn btn-games btn-sm btn-full" data-launch-game="${escapeHtml(g.id)}">Play</button>
+                <div class="row" style="gap:4px;">
+                  <button type="button" class="icon-ghost" data-fav-game="${escapeHtml(g.id)}" aria-label="Yêu thích">${g.favorite ? ICONS.starFilled : ICONS.star}</button>
+                  <button type="button" class="icon-ghost" data-export-save="${escapeHtml(g.id)}" title="Xuất save" style="font-size:11px;">Save↓</button>
+                  <button type="button" class="icon-ghost" data-import-save="${escapeHtml(g.id)}" title="Nhập save" style="font-size:11px;">Save↑</button>
+                  <button type="button" class="icon-ghost" data-uninstall-game="${escapeHtml(g.id)}" title="Gỡ cài đặt" style="font-size:11px;color:var(--fail);">Gỡ</button>
+                </div>
+              </div>
+            `
+            )
+            .join('')}
+        </div>
+      `;
+
   return `
     ${renderModeSwitch()}
-    <div class="card">
-      <div class="row">
-        <div>
-          <div class="eyebrow-muted">KHỞI HÀNH</div>
-          <div class="mono" style="font-size:28px;font-weight:800;">${escapeHtml(flightConfig.fromAirport || '---')}</div>
-        </div>
-        <div style="text-align:center;color:var(--games);">
-          ${ICONS.plane}
-          <div class="muted" style="font-size:11px;">ước tính offline</div>
-        </div>
-        <div style="text-align:right;">
-          <div class="eyebrow-muted">ĐẾN</div>
-          <div class="mono" style="font-size:28px;font-weight:800;">${escapeHtml(flightConfig.toAirport || '---')}</div>
-        </div>
+    ${boardingCard}
+    ${continueCard}
+
+    <div class="row">
+      <div>
+        <div class="eyebrow">THƯ VIỆN OFFLINE</div>
+        <h1 class="page-title">${gamesTab === 'home' ? 'Game của bạn' : 'Thư viện Games'}</h1>
       </div>
-      <div style="border-top:2px dashed var(--border);"></div>
-      <div class="row" style="align-items:flex-end;">
-        <div>
-          <div class="eyebrow-muted">CÒN LẠI</div>
-          <div class="mono" style="font-size:32px;font-weight:700;color:var(--games);">${formatHoursMinutes(fc.remainingMinutes)}</div>
-        </div>
-        <div class="muted">Đã bay ${formatHoursMinutes(fc.elapsedMinutes)}</div>
-      </div>
-      <div class="progress-track"><div class="progress-fill-games" style="width:${fc.progressPercent.toFixed(1)}%"></div></div>
+      <button type="button" class="btn btn-games btn-sm" id="btn-import-game">+ Nhập game</button>
     </div>
 
-    <div class="card" style="align-items:center;text-align:center;padding:24px 16px;">
-      <div style="color:var(--games);">${ICONS.gamepadTab}</div>
-      <div style="font-size:16px;font-weight:700;">Chưa có game offline nào được cài đặt</div>
-      <div class="muted">
-        Phiên bản hiện tại ưu tiên hoàn thiện trải nghiệm <strong>Video offline</strong> trước giờ bay.
-        Kiến trúc mô-đun Games (hỗ trợ cả màn hình dọc và ngang) đã sẵn sàng cho giai đoạn tiếp theo.
-      </div>
-      <button type="button" class="btn btn-video" id="btn-back-to-video">Chuyển sang Video</button>
-    </div>
+    ${
+      readyGames.length > 0
+        ? `<div class="card" style="padding:10px 14px;gap:4px;">
+             <div class="row">
+               <span class="muted">Đã cài: <strong style="color:var(--text)">${readyGames.length} game</strong> · Tổng chơi: ${formatVietnameseDuration(totalPlaySec)}</span>
+               <span class="mono muted">${formatBytes(totalGameBytes)}</span>
+             </div>
+           </div>
+           <div class="search-bar">
+             <div class="search-wrap">
+               ${ICONS.search}
+               <input type="search" id="game-search" class="input-box" placeholder="Tìm game..." value="${escapeHtml(gameSearchQuery)}" />
+             </div>
+             <button type="button" class="chip ${gameFilterFavOnly ? 'active-video' : ''}" id="btn-game-fav-filter">Yêu thích</button>
+           </div>`
+        : ''
+    }
+
+    ${installBox}
+    ${gamesContent}
   `;
 }
 
@@ -1185,6 +1340,7 @@ function bindScreenEvents(): void {
   // Offline Readiness events
   document.getElementById('btn-verify-all')?.addEventListener('click', async () => {
     await verifyOpfsReadability();
+    gameReadiness = await verifyInstalledGames();
     lastProbe = await runDiagnosticsProbe(metrics);
     renderApp();
   });
@@ -1292,16 +1448,88 @@ function bindScreenEvents(): void {
     renderApp();
   });
 
-  // Games / Profile shortcuts
-  document.getElementById('btn-back-to-video')?.addEventListener('click', () => {
-    appMode = 'video';
-    videoTab = 'library';
+  // Games Library & Save management events
+  const triggerGamePicker = () => {
+    const inp = document.getElementById('file-input-game') as HTMLInputElement;
+    inp.value = '';
+    inp.click();
+  };
+  document.getElementById('btn-import-game')?.addEventListener('click', triggerGamePicker);
+  document.getElementById('btn-import-game-empty')?.addEventListener('click', triggerGamePicker);
+  document.getElementById('btn-cancel-game-install')?.addEventListener('click', () => {
+    currentGameInstallAbort?.abort();
+  });
+  document.getElementById('game-search')?.addEventListener('input', (e) => {
+    gameSearchQuery = (e.target as HTMLInputElement).value;
     renderApp();
   });
+  document.getElementById('btn-game-fav-filter')?.addEventListener('click', () => {
+    gameFilterFavOnly = !gameFilterFavOnly;
+    renderApp();
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-launch-game]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const g = games.find((x) => x.id === btn.dataset.launchGame);
+      if (g) gameRuntime.launch(g);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-fav-game]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const g = games.find((x) => x.id === btn.dataset.favGame);
+      if (!g) return;
+      await saveGameRecord({ ...g, favorite: !g.favorite });
+      games = await listGameRecords();
+      renderApp();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-export-save]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const gid = btn.dataset.exportSave!;
+      const saves = await listGameSaves(gid);
+      if (saves.length === 0) {
+        alert('Game này chưa có dữ liệu save nào.');
+        return;
+      }
+      const blob = new Blob(
+        [JSON.stringify({ gameId: gid, exportedAt: Date.now(), saves }, null, 2)],
+        { type: 'application/json' }
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${gid}-saves.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-import-save]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const gid = btn.dataset.importSave!;
+      const inp = document.getElementById('file-input-save') as HTMLInputElement;
+      inp.dataset.targetGameId = gid;
+      inp.value = '';
+      inp.click();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-uninstall-game]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const g = games.find((x) => x.id === btn.dataset.uninstallGame);
+      if (!g) return;
+      if (!confirm(`Gỡ cài đặt "${g.manifest.name}" khỏi FlightOS?`)) return;
+      const keepSaves = confirm('Bạn có muốn GIỮ LẠI dữ liệu save của game này không?\n(OK = Giữ save, Cancel = Xóa luôn save)');
+      await uninstallGame(g.id, keepSaves);
+      games = await listGameRecords();
+      gameReadiness = await verifyInstalledGames();
+      renderApp();
+    });
+  });
+
+  // Profile shortcuts
   document.getElementById('btn-go-offline-check')?.addEventListener('click', async () => {
     appMode = 'video';
     videoTab = 'offline';
     await verifyOpfsReadability();
+    gameReadiness = await verifyInstalledGames();
     lastProbe = await runDiagnosticsProbe(metrics);
     renderApp();
   });
@@ -1315,8 +1543,11 @@ async function bootstrap(): Promise<void> {
       <div id="nav-mount"></div>
     </div>
     <div id="player-mount"></div>
+    <div id="game-runtime-mount"></div>
     <input type="file" id="file-input-opfs" class="hidden" accept="video/*,.mp4,.m4v,.mov,.mkv,.webm" />
     <input type="file" id="file-input-direct" class="hidden" accept="video/*,.mp4,.m4v,.mov,.mkv,.webm" />
+    <input type="file" id="file-input-game" class="hidden" accept=".flightgame,.zip,.html,.htm" />
+    <input type="file" id="file-input-save" class="hidden" accept=".json,application/json" />
   `;
 
   // Load persisted settings & flight config (non-destructive)
@@ -1359,9 +1590,19 @@ async function bootstrap(): Promise<void> {
     },
   });
 
+  gameRuntime = new FlightGameRuntime(document.getElementById('game-runtime-mount')!, {
+    onExit: async () => {
+      games = await listGameRecords();
+      gameReadiness = await verifyInstalledGames();
+      renderApp();
+    },
+  });
+
   // Global file pickers
   const inputOpfs = document.getElementById('file-input-opfs') as HTMLInputElement;
   const inputDirect = document.getElementById('file-input-direct') as HTMLInputElement;
+  const inputGame = document.getElementById('file-input-game') as HTMLInputElement;
+  const inputSave = document.getElementById('file-input-save') as HTMLInputElement;
   inputOpfs.addEventListener('change', () => {
     const f = inputOpfs.files?.[0];
     if (f) void handleOpfsImport(f);
@@ -1370,15 +1611,80 @@ async function bootstrap(): Promise<void> {
     const f = inputDirect.files?.[0];
     if (f) handleDirectPlay(f);
   });
+  inputGame.addEventListener('change', async () => {
+    const f = inputGame.files?.[0];
+    if (!f) return;
+    currentGameInstallAbort = new AbortController();
+    gameInstallProgress = { active: true, text: `Đang cài ${f.name}...`, percent: 5 };
+    renderApp();
+    try {
+      await installGamePackage(
+        f,
+        (p) => {
+          gameInstallProgress = {
+            active: true,
+            text: `${p.phase === 'extracting' ? 'Giải nén' : p.phase === 'verifying' ? 'Xác minh' : 'Kiểm tra'}: ${p.currentFile}`,
+            percent: p.percent,
+          };
+          renderApp();
+        },
+        async (existing, incoming) =>
+          confirm(
+            `Game "${existing.manifest.name}" (v${existing.manifest.version}) đã được cài.\nCập nhật sang "${incoming.name}" (v${incoming.version})?\n(Dữ liệu save của bạn sẽ được giữ nguyên.)`
+          ),
+        currentGameInstallAbort.signal
+      );
+      gameInstallProgress.active = false;
+      games = await listGameRecords();
+      gameReadiness = await verifyInstalledGames();
+      renderApp();
+    } catch (err) {
+      gameInstallProgress.active = false;
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        alert(`Cài đặt game thất bại:\n${err instanceof Error ? err.message : String(err)}`);
+      }
+      renderApp();
+    } finally {
+      currentGameInstallAbort = null;
+    }
+  });
+  inputSave.addEventListener('change', async () => {
+    const f = inputSave.files?.[0];
+    const targetId = inputSave.dataset.targetGameId;
+    if (!f || !targetId) return;
+    try {
+      const parsed = JSON.parse(await f.text()) as { gameId?: string; saves?: Array<{ slot: string; saveVersion?: number; savedAt?: number; data: unknown }> };
+      if (parsed.gameId && parsed.gameId !== targetId) {
+        if (!confirm(`Tệp save này thuộc game "${parsed.gameId}", khác với "${targetId}". Vẫn nhập?`)) return;
+      }
+      for (const s of parsed.saves || []) {
+        const serialized = JSON.stringify(s.data ?? null);
+        await putGameSave({
+          key: `${targetId}::${s.slot}`,
+          gameId: targetId,
+          slot: s.slot,
+          saveVersion: s.saveVersion || 1,
+          savedAt: s.savedAt || Date.now(),
+          sizeBytes: serialized.length,
+          data: s.data ?? null,
+        });
+      }
+      alert(`Đã nhập ${(parsed.saves || []).length} ô save thành công.`);
+    } catch (err) {
+      alert(`Lỗi nhập tệp save: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
 
   await registerServiceWorker();
 
   videos = await listVideoRecords();
+  games = await listGameRecords();
   const validPaths = new Set(
     videos.filter((r) => r.importState === 'Ready' && r.opfsPath).map((r) => r.opfsPath as string)
   );
   await cleanupOrphanOPFSFiles(validPaths);
   await verifyOpfsReadability();
+  gameReadiness = await verifyInstalledGames();
   lastProbe = await runDiagnosticsProbe(metrics);
 
   renderApp();
