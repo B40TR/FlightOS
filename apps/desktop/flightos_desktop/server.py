@@ -54,8 +54,33 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                 self.wfile.write(html_bytes)
                 return
 
+            if parsed.path.startswith("/api/preview/"):
+                from urllib.parse import unquote
+                raw_name = unquote(parsed.path[len("/api/preview/"):])
+                target = safe_resolve_under(cfg.videos_dir, raw_name)
+                if not target:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Video not found")
+                    return
+                size = target.stat().st_size
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(size))
+                self.send_header("Accept-Ranges", "none")
+                self.end_headers()
+                with target.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(256 * 1024)
+                        if not chunk:
+                            break
+                        try:
+                            self.wfile.write(chunk)
+                        except (BrokenPipeError, ConnectionResetError):
+                            break
+                return
+
             if parsed.path == "/api/state":
                 deps = detect_dependencies()
+                active_names = {t["file"] for t in transfer.active_transfers.values()}
                 videos = []
                 for p in sorted(cfg.videos_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
                     if not p.is_file() or p.name.startswith("."):
@@ -67,12 +92,19 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                             meta = json.loads(meta_path.read_text(encoding="utf-8"))
                         except Exception:
                             meta = {}
+                    if p.name in active_names:
+                        t_state = "Đang gửi"
+                    elif p.name in transfer.completed_files:
+                        t_state = "Đã gửi qua Wi-Fi"
+                    else:
+                        t_state = "Sẵn sàng gửi"
                     videos.append(
                         {
                             "fileName": p.name,
                             "title": meta.get("title") or p.stem,
                             "sizeBytes": p.stat().st_size,
-                            "prepResult": meta.get("prepResult") or "Local File",
+                            "prepResult": meta.get("prepResult") or "Tệp cục bộ",
+                            "transferState": t_state,
                             "addedAt": meta.get("addedAt") or p.stat().st_mtime,
                         }
                     )

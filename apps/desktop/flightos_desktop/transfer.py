@@ -96,10 +96,10 @@ def generate_qr_svg(data: str) -> str:
 
         buf = io.BytesIO()
         qr = segno.make(data, error="m")
-        qr.svg(buf, scale=5, border=2, dark="#f0f6fc", light="#0d1117")
+        qr.svg(buf, scale=5, border=1, dark="#0B0D12", light="#F2EFE8")
         return buf.getvalue().decode("utf-8")
     except Exception:
-        return f'<div style="padding:12px;border:1px dashed #38bdf8;border-radius:8px;font-size:12px;">Install <code>segno</code> via SETUP_FLIGHTOS.bat for QR code.<br>URL: {html.escape(data)}</div>'
+        return f'<div style="padding:12px;border:1px dashed #FFB347;border-radius:8px;font-size:12px;color:#0B0D12;">Cài <code>segno</code> qua SETUP_FLIGHTOS.bat để hiện mã QR.<br>URL: {html.escape(data)}</div>'
 
 
 class LocalTransferServer:
@@ -111,6 +111,7 @@ class LocalTransferServer:
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.active_transfers: dict[str, dict] = {}
+        self.completed_files: set[str] = set()
         self._lock = threading.Lock()
 
     @property
@@ -283,6 +284,10 @@ class LocalTransferServer:
                                     "sentBytes": sent,
                                     "totalBytes": content_len,
                                 }
+                    # Only mark as received/sent when the full file byte range was delivered
+                    if sent >= file_size and start == 0:
+                        with parent._lock:
+                            parent.completed_files.add(file_path.name)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
                 finally:

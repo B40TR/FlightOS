@@ -120,7 +120,28 @@ export async function deleteVideoRecord(id: string): Promise<void> {
 
 export async function updatePlaybackProgress(
   id: string,
-  patch: Partial<Pick<VideoRecord, 'currentTimeSec' | 'playbackRate' | 'watched' | 'lastPlayedAt' | 'durationSec' | 'width' | 'height' | 'codecInfo'>>
+  patch: Partial<
+    Pick<
+      VideoRecord,
+      | 'currentTimeSec'
+      | 'playbackRate'
+      | 'watched'
+      | 'lastPlayedAt'
+      | 'durationSec'
+      | 'width'
+      | 'height'
+      | 'codecInfo'
+      | 'favorite'
+      | 'playlist'
+      | 'channel'
+      | 'category'
+      | 'title'
+      | 'thumbnailDataUrl'
+      | 'subtitleVtt'
+      | 'subtitleLabel'
+      | 'offlineVerifiedAt'
+    >
+  >
 ): Promise<void> {
   const db = await openDB();
   try {
