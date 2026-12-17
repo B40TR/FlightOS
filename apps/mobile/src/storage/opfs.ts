@@ -365,6 +365,7 @@ export async function cleanupOrphanOPFSFiles(validPaths: Set<string>): Promise<n
     const dir = await root.getDirectoryHandle(MEDIA_DIR, { create: false });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     for await (const [name] of (dir as any).entries() as AsyncIterable<[string, FileSystemHandle]>) {
+      if (name.startsWith('__part_')) continue; // preserve resumable Direct Sync partial files
       if (!validPaths.has(name)) {
         await dir.removeEntry(name).catch(() => {});
         removed++;
@@ -374,4 +375,86 @@ export async function cleanupOrphanOPFSFiles(validPaths: Set<string>): Promise<n
     // media dir may not exist yet
   }
   return removed;
+}
+
+export class OpfsStreamWriter {
+  private worker: Worker;
+  private reqSeq = 0;
+  private pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+
+  constructor() {
+    this.worker = new Worker(new URL('./opfs-worker.ts', import.meta.url), { type: 'module' });
+    this.worker.onmessage = (ev) => {
+      const data = ev.data as Record<string, unknown>;
+      const reqId = Number(data.reqId || 0);
+      const entry = this.pending.get(reqId);
+      if (!entry) return;
+      this.pending.delete(reqId);
+      if (data.type === 'stream-error') {
+        entry.reject(new Error(String(data.error || 'OPFS stream error')));
+      } else {
+        entry.resolve(data);
+      }
+    };
+    this.worker.onerror = (err) => {
+      for (const [, entry] of this.pending) {
+        entry.reject(new Error(err.message || 'OPFS stream worker crashed'));
+      }
+      this.pending.clear();
+    };
+  }
+
+  private call(msg: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const reqId = ++this.reqSeq;
+    return new Promise((resolve, reject) => {
+      this.pending.set(reqId, { resolve, reject });
+      this.worker.postMessage({ ...msg, reqId });
+    });
+  }
+
+  async open(tempName: string, resumeOffset = 0): Promise<number> {
+    const res = await this.call({ type: 'stream-open', tempName, resumeOffset });
+    return Number(res.resumeAt || 0);
+  }
+
+  writeChunk(offset: number, buffer: ArrayBuffer, byteOffset: number, byteLength: number): void {
+    this.worker.postMessage(
+      { type: 'stream-write', offset, byteOffset, byteLength, buffer },
+      [buffer]
+    );
+  }
+
+  async flush(): Promise<number> {
+    const res = await this.call({ type: 'stream-flush' });
+    return Number(res.size || 0);
+  }
+
+  async finalize(
+    expectedSize: number,
+    expectedHash: string,
+    blockSize: number,
+    targetName: string | null
+  ): Promise<{ size: number; rootHash: string; fileName: string }> {
+    const res = await this.call({
+      type: 'stream-finalize',
+      expectedSize,
+      expectedHash,
+      blockSize,
+      targetName,
+    });
+    return {
+      size: Number(res.size || 0),
+      rootHash: String(res.rootHash || ''),
+      fileName: String(res.fileName || ''),
+    };
+  }
+
+  async abort(keepPartial: boolean): Promise<void> {
+    await this.call({ type: 'stream-abort', keepPartial }).catch(() => {});
+  }
+
+  dispose(): void {
+    this.worker.terminate();
+    this.pending.clear();
+  }
 }

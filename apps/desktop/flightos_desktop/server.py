@@ -17,10 +17,12 @@ from urllib.parse import unquote, urlparse
 
 from .config import DesktopConfig, default_config
 from .deps import detect_dependencies
+from .devices import BLOCK_HASH_SIZE, DeviceRegistry
 from .downloader import DownloadManager
 from .games import DesktopGameManager
 from .media import decide_preparation, execute_preparation, probe_media
-from .transfer import LocalTransferServer, generate_qr_svg, safe_resolve_under
+from .stun import LocalStunServer
+from .transfer import LocalTransferServer, detect_lan_ip, generate_qr_svg, parse_byte_range, safe_resolve_under
 from .ui_html import render_dashboard_html
 
 
@@ -57,7 +59,7 @@ def check_request_origin(headers, method: str, path: str, port: int, api_token: 
     if site in {"cross-site", "same-site"} and not is_preview_asset:
         return "Cross-site request refused"
 
-    needs_token = method != "GET" or path == "/api/state"
+    needs_token = method != "GET" or path == "/api/state" or path.startswith("/api/sync/")
     if needs_token:
         given = headers.get("X-FlightOS-Token") or ""
         if not given or not hmac.compare_digest(given, api_token):
@@ -73,6 +75,16 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
     api_token = secrets.token_urlsafe(24)
     manager = DownloadManager(cfg)
     game_manager = DesktopGameManager(cfg)
+    devices = DeviceRegistry(cfg.metadata_dir)
+    stun_server = LocalStunServer(port=cfg.stun_port)
+    try:
+        actual_stun_port = stun_server.start()
+    except OSError:
+        stun_server = LocalStunServer(port=0)
+        try:
+            actual_stun_port = stun_server.start()
+        except OSError:
+            actual_stun_port = 0
     transfer = LocalTransferServer(
         cfg.videos_dir,
         cfg.subtitles_dir,
@@ -190,6 +202,126 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                 self.wfile.write(raw)
                 return
 
+            if parsed.path.startswith("/api/sync/file/"):
+                rest = unquote(parsed.path[len("/api/sync/file/") :])
+                parts = rest.split("/", 1)
+                if len(parts) != 2:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Invalid sync file path")
+                    return
+                kind, raw_name = parts[0], parts[1]
+                base_map = {
+                    "video": cfg.videos_dir,
+                    "subtitle": cfg.subtitles_dir,
+                    "game": cfg.games_packages_dir,
+                }
+                base_dir = base_map.get(kind)
+                if not base_dir:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Invalid sync kind")
+                    return
+                target = safe_resolve_under(base_dir, raw_name)
+                if not target:
+                    self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+                    return
+                file_size = target.stat().st_size
+                range_hdr = self.headers.get("Range")
+                start, end = 0, max(0, file_size - 1)
+                status = HTTPStatus.OK
+                if range_hdr:
+                    pr = parse_byte_range(range_hdr, file_size)
+                    if pr is None:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    start, end = pr
+                    status = HTTPStatus.PARTIAL_CONTENT
+                content_len = (end - start + 1) if file_size > 0 else 0
+                self.send_response(status)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(content_len))
+                if status == HTTPStatus.PARTIAL_CONTENT:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                with target.open("rb") as fh:
+                    fh.seek(start)
+                    remaining = content_len
+                    while remaining > 0:
+                        chunk = fh.read(min(256 * 1024, remaining))
+                        if not chunk:
+                            break
+                        try:
+                            self.wfile.write(chunk)
+                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                            break
+                        remaining -= len(chunk)
+                return
+
+            if parsed.path.startswith("/api/sync/hash/"):
+                rest = unquote(parsed.path[len("/api/sync/hash/") :])
+                parts = rest.split("/", 1)
+                if len(parts) != 2:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Invalid hash path")
+                    return
+                kind, raw_name = parts[0], parts[1]
+                base_dir = cfg.videos_dir if kind == "video" else (cfg.games_packages_dir if kind == "game" else None)
+                if not base_dir:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Invalid kind")
+                    return
+                target = safe_resolve_under(base_dir, raw_name)
+                if not target:
+                    self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+                    return
+                root_hash = devices.get_cached_hash(target)
+                size_bytes = target.stat().st_size
+                extra: dict = {}
+                if kind == "video":
+                    meta_path = cfg.metadata_dir / f"{target.stem}.flightos.json"
+                    if meta_path.exists():
+                        try:
+                            extra = json.loads(meta_path.read_text(encoding="utf-8"))
+                        except Exception:
+                            extra = {}
+                    # Attach first matching .vtt subtitle text if small (< 2 MB)
+                    sub_text = None
+                    sub_label = None
+                    for sub in cfg.subtitles_dir.glob(f"{target.stem}*.vtt"):
+                        if sub.is_file() and sub.stat().st_size <= 2 * 1024 * 1024:
+                            try:
+                                sub_text = sub.read_text(encoding="utf-8", errors="replace")
+                                sub_label = sub.stem
+                                break
+                            except OSError:
+                                pass
+                    self._send_json({
+                        "kind": "video",
+                        "fileName": target.name,
+                        "title": extra.get("title") or target.stem,
+                        "sizeBytes": size_bytes,
+                        "blockSize": BLOCK_HASH_SIZE,
+                        "rootHash": root_hash,
+                        "contentId": f"vid-{root_hash[:16]}",
+                        "durationSec": extra.get("durationSec"),
+                        "subtitleVtt": sub_text,
+                        "subtitleLabel": sub_label,
+                    })
+                else:
+                    matched = next((g for g in game_manager.list_games() if g["packageFile"] == target.name), None)
+                    self._send_json({
+                        "kind": "game",
+                        "fileName": target.name,
+                        "title": (matched or {}).get("name") or target.stem,
+                        "gameId": (matched or {}).get("id"),
+                        "version": (matched or {}).get("version"),
+                        "sizeBytes": size_bytes,
+                        "blockSize": BLOCK_HASH_SIZE,
+                        "rootHash": root_hash,
+                        "contentId": f"game-{(matched or {}).get('id') or root_hash[:12]}-{(matched or {}).get('version') or '1'}",
+                    })
+                return
+
             if parsed.path == "/api/state":
                 deps = detect_dependencies()
                 active_names = {t["file"] for t in transfer.active_transfers.values()}
@@ -215,6 +347,7 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                             "fileName": p.name,
                             "title": meta.get("title") or p.stem,
                             "sizeBytes": p.stat().st_size,
+                            "durationSec": meta.get("durationSec"),
                             "prepResult": meta.get("prepResult") or "Tệp cục bộ",
                             "transferState": t_state,
                             "addedAt": meta.get("addedAt") or p.stat().st_mtime,
@@ -238,6 +371,14 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                         "jobs": manager.list_jobs(),
                         "library": videos,
                         "games": games_list,
+                        "devices": devices.list_devices(include_secrets=True),
+                        "syncInfo": {
+                            "desktopId": devices.desktop_id,
+                            "lanIp": detect_lan_ip(),
+                            "stunPort": actual_stun_port,
+                            "stunRunning": stun_server.running,
+                            "mobileUrl": devices.mobile_url,
+                        },
                         "transfer": {
                             "running": transfer.running,
                             "url": transfer_url,
@@ -416,6 +557,96 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
                 self._send_json({"exported": exported, "exportsDir": str(cfg.exports_dir)})
                 return
 
+            if parsed.path == "/api/devices/pair/start":
+                desktop_name = str(data.get("desktopName") or "FlightOS Desktop").strip()[:64] or "FlightOS Desktop"
+                lan_ip = detect_lan_ip()
+                sess = devices.create_pairing_session(lan_ip, actual_stun_port, desktop_name=desktop_name)
+                self._send_json({"ok": True, "session": sess})
+                return
+
+            if parsed.path == "/api/devices/pair/complete":
+                sid = str(data.get("sessionId") or "")
+                dev_name = str(data.get("deviceName") or "iPhone FlightOS")
+                ver = str(data.get("flightosVersion") or "0.2.0")
+                ua = str(data.get("userAgent") or "")
+                try:
+                    rec = devices.complete_pairing(sid, dev_name, flightos_version=ver, user_agent=ua)
+                    self._send_json({"ok": True, "device": rec})
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if parsed.path == "/api/devices/inventory":
+                did = str(data.get("deviceId") or "")
+                inv = data.get("inventory")
+                if not isinstance(inv, dict):
+                    self._send_json({"error": "Invalid inventory object"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    rec = devices.update_device_inventory(
+                        did,
+                        inv,
+                        flightos_version=data.get("flightosVersion"),
+                        device_name=data.get("deviceName"),
+                    )
+                    self._send_json({"ok": True, "device": rec})
+                except PermissionError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.FORBIDDEN)
+                except KeyError:
+                    self._send_json({"error": "Device not found"}, HTTPStatus.NOT_FOUND)
+                return
+
+            if parsed.path == "/api/devices/rename":
+                did = str(data.get("deviceId") or "")
+                new_name = str(data.get("name") or "")
+                try:
+                    rec = devices.rename_device(did, new_name)
+                    self._send_json({"ok": True, "device": rec})
+                except (ValueError, KeyError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if parsed.path == "/api/devices/revoke":
+                did = str(data.get("deviceId") or "")
+                ok = devices.revoke_device(did)
+                self._send_json({"ok": ok})
+                return
+
+            if parsed.path == "/api/devices/forget":
+                did = str(data.get("deviceId") or "")
+                ok = devices.forget_device(did)
+                self._send_json({"ok": ok})
+                return
+
+            if parsed.path == "/api/devices/saves/backup":
+                did = str(data.get("deviceId") or "")
+                gid = str(data.get("gameId") or "")
+                saves = data.get("saves")
+                if not isinstance(saves, list):
+                    self._send_json({"error": "saves must be a list"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    info = devices.save_game_backup(did, gid, saves)
+                    self._send_json({"ok": True, "backup": info})
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if parsed.path == "/api/devices/saves/list":
+                did = str(data.get("deviceId") or "")
+                self._send_json({"ok": True, "backups": devices.list_game_backups(did)})
+                return
+
+            if parsed.path == "/api/devices/saves/get":
+                did = str(data.get("deviceId") or "")
+                gid = str(data.get("gameId") or "")
+                b = devices.get_game_backup(did, gid)
+                if not b:
+                    self._send_json({"error": "Backup not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "backup": b})
+                return
+
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
         def do_PUT(self) -> None:  # noqa: N802
@@ -427,6 +658,8 @@ def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, Down
 
     httpd = ThreadingHTTPServer((cfg.desktop_host, cfg.desktop_port), DesktopHandler)
     httpd.api_token = api_token  # type: ignore[attr-defined]  # for tests
+    httpd.stun_server = stun_server  # type: ignore[attr-defined]
+    httpd.devices = devices  # type: ignore[attr-defined]
     return httpd, manager, transfer
 
 
@@ -444,6 +677,9 @@ def main() -> None:
         print("\nShutting down FlightOS Desktop...")
     finally:
         transfer.stop()
+        stun_srv = getattr(httpd, "stun_server", None)
+        if stun_srv is not None:
+            stun_srv.stop()
         httpd.server_close()
 
 

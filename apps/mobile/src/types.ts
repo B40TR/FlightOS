@@ -45,6 +45,7 @@ export interface VideoRecord {
   subtitleVtt?: string;
   subtitleLabel?: string;
   offlineVerifiedAt?: number;
+  contentHash?: string;
 }
 
 export interface AppSettings {
@@ -141,6 +142,7 @@ export interface InstalledGameRecord {
   favorite?: boolean;
   achievements?: string[];
   runtimeVerifiedAt?: number | null;
+  contentHash?: string;
 }
 
 export interface GameSaveRecord {

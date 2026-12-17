@@ -19,6 +19,7 @@ class DesktopConfig:
     desktop_host: str = "127.0.0.1"
     desktop_port: int = 8765
     transfer_port: int = 8766
+    stun_port: int = 8767
     max_concurrent_downloads: int = 2
 
 

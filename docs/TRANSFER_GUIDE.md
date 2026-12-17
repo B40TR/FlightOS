@@ -1,10 +1,24 @@
 # FlightOS — Laptop-to-iPhone Transfer Guide
 
-FlightOS supports four practical offline transfer methods so you never have to upload personal videos to the internet.
+FlightOS supports **Direct Sync** (primary workflow) plus three offline fallback methods so you never have to upload personal media to cloud storage.
 
 ---
 
-## Method 1 — Local Wi-Fi HTTP Transfer (Recommended, Fastest Setup)
+## Method 0 — Direct Sync (Primary Workflow — No Files App Needed)
+
+Transfers videos and installs `.flightgame` packages **directly from FlightOS Desktop into FlightOS Mobile OPFS storage** over your local Wi-Fi (WebRTC DataChannel + local LAN STUN + AES-256-GCM encrypted signaling). Zero media ever leaves your local network.
+
+1. Double-click `START_FLIGHTOS.bat` to open **FlightOS Desktop** (`http://127.0.0.1:8765/`).
+2. Open **Thiết bị (Devices)** → click **+ Ghép đôi iPhone mới**.
+3. Scan the QR code with your iPhone Camera (or enter the 8-character pairing code in **FlightOS Mobile → Nhập → Kết nối Desktop**). Confirm pairing once.
+4. From **Thư viện**, **Games**, or **Chuẩn bị bay (Prepare Flight)**, select videos/games and click **Gửi sang iPhone** / **Cài lên iPhone**.
+5. Keep FlightOS Mobile open in the foreground during large transfers (toggle **Giữ sáng màn hình** if supported). If interrupted or backgrounded, FlightOS saves a checkpoint and automatically resumes when reconnected.
+
+> **USB Networking Note**: Safari PWAs do not support Apple Devices File Sharing directly into OPFS. However, if you connect your iPhone to Windows via USB with **USB Tethering / Personal Hotspot**, Windows and iPhone establish a direct local IP link (`172.20.10.x`) that works automatically with the exact same Direct Sync protocol over the USB cable.
+
+---
+
+## Method 1 — Local Wi-Fi HTTP Transfer (Fallback)
 
 Both your Windows laptop and iPhone must be on the same Wi-Fi network.
 

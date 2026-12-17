@@ -35,6 +35,7 @@ import {
   requestPersistentStorage,
 } from './storage/opfs';
 import { applyWaitingUpdate, registerServiceWorker } from './sw/sw-client';
+import { DirectSyncClient } from './sync/direct-sync';
 import {
   DEFAULT_SETTINGS,
   type AppSettings,
@@ -123,6 +124,22 @@ let importStatus: {
 
 let player: FlightVideoPlayer;
 let flightTickTimer: ReturnType<typeof setInterval> | null = null;
+let directSync: DirectSyncClient;
+let syncToastText = '';
+let syncToastTimer: ReturnType<typeof setTimeout> | null = null;
+let showSyncDiag = false;
+let showOfflineSdp = false;
+let offlineAnswerOutput = '';
+
+function showSyncToast(msg: string): void {
+  syncToastText = msg;
+  if (syncToastTimer) clearTimeout(syncToastTimer);
+  syncToastTimer = setTimeout(() => {
+    syncToastText = '';
+    renderApp();
+  }, 4500);
+  renderApp();
+}
 
 function badgeClass(status: DiagnosticStatus): string {
   return status === 'REQUIRES PHYSICAL DEVICE TEST' ? 'badge-PHYSICAL' : `badge-${status}`;
@@ -581,14 +598,213 @@ function renderVideoLibrary(): string {
   `;
 }
 
+function renderDirectSyncStatusBar(): string {
+  if (!directSync) return '';
+  const st = directSync.connectionState;
+  const tr = directSync.activeTransfer;
+  const dotColor =
+    st === 'connected'
+      ? 'var(--ok)'
+      : st === 'signaling' || st === 'connecting' || st === 'authenticating'
+        ? 'var(--games)'
+        : st === 'error'
+          ? 'var(--fail)'
+          : 'var(--muted)';
+  const label =
+    st === 'connected'
+      ? `Desktop: ${directSync.activeDesktop?.desktopName || 'Đã kết nối'}`
+      : st === 'signaling'
+        ? 'Đang tìm Desktop...'
+        : st === 'connecting' || st === 'authenticating'
+          ? 'Đang xác thực kết nối...'
+          : st === 'error'
+            ? 'Lỗi kết nối Desktop'
+            : directSync.pairedDesktops.length > 0
+              ? 'Desktop ngoại tuyến'
+              : 'Chưa ghép đôi Desktop';
+
+  const transferBadge =
+    tr && (tr.stage === 'transferring' || tr.stage === 'verifying' || tr.stage === 'installing')
+      ? `<span class="mono" style="font-size:11px;color:var(--video);font-weight:700;">${tr.stage === 'verifying' ? 'Xác minh...' : tr.stage === 'installing' ? 'Đang cài...' : `${tr.percent.toFixed(0)}% · ${(tr.speedBytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`}</span>`
+      : '';
+
+  return `
+    <button type="button" id="btn-sync-pill" style="display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:8px 12px;border-radius:12px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:12px;cursor:pointer;text-align:left;">
+      <span style="display:flex;align-items:center;gap:8px;min-width:0;">
+        <span style="width:8px;height:8px;border-radius:50%;background:${dotColor};flex-shrink:0;"></span>
+        <span style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(label)}</span>
+      </span>
+      ${transferBadge || '<span class="muted" style="font-size:11px;">Đồng bộ ▸</span>'}
+    </button>
+    ${syncToastText ? `<div class="card" style="padding:10px 12px;border-color:rgba(111,195,255,0.45);font-size:12.5px;color:var(--video);">${escapeHtml(syncToastText)}</div>` : ''}
+  `;
+}
+
+function renderDirectSyncSection(): string {
+  if (!directSync) return '';
+  const st = directSync.connectionState;
+  const tr = directSync.activeTransfer;
+  const diag = directSync.diagnostics;
+  const paired = directSync.pairedDesktops;
+  const cps = directSync.checkpoints;
+
+  const etaText = (sec: number | null) => {
+    if (sec === null || !Number.isFinite(sec) || sec <= 0) return '—';
+    if (sec < 60) return `${Math.ceil(sec)}s`;
+    return `${Math.floor(sec / 60)}p ${Math.ceil(sec % 60)}s`;
+  };
+
+  return `
+    <div class="eyebrow-muted">KẾT NỐI TRỰC TIẾP DESKTOP (DIRECT SYNC)</div>
+    <div class="card" style="gap:12px;">
+      <div class="row">
+        <div style="flex:1;">
+          <div style="font-weight:700;font-size:15px;">Đồng bộ thẳng vào FlightOS</div>
+          <div class="muted" style="font-size:12px;">Nhận video &amp; cài game trực tiếp qua Wi-Fi (WebRTC LAN), không cần qua ứng dụng Tệp.</div>
+        </div>
+        <span class="badge ${st === 'connected' ? 'badge-PASS' : st === 'error' ? 'badge-FAIL' : 'badge-WARNING'}">${escapeHtml(st.toUpperCase())}</span>
+      </div>
+
+      ${
+        tr && tr.stage !== 'idle'
+          ? `<div style="padding:12px;border-radius:12px;background:var(--bg);border:1px solid var(--border);display:flex;flex-direction:column;gap:8px;">
+              <div class="row">
+                <div style="font-weight:700;font-size:13.5px;flex:1;word-break:break-word;">${tr.kind === 'game' ? '🎮' : '🎬'} ${escapeHtml(tr.title)}</div>
+                <span class="mono" style="color:var(--video);font-weight:700;">${tr.percent.toFixed(0)}%</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill-video" style="width:${tr.percent.toFixed(1)}%"></div></div>
+              <div class="row" style="font-size:11.5px;">
+                <span class="muted">${formatBytes(tr.receivedBytes)} / ${formatBytes(tr.totalBytes)} · ${(tr.speedBytesPerSec / (1024 * 1024)).toFixed(2)} MB/s · Còn ${etaText(tr.etaSec)}</span>
+                ${
+                  tr.stage === 'transferring' || tr.stage === 'preparing'
+                    ? '<button type="button" class="btn btn-sm btn-danger" id="btn-sync-cancel">Hủy</button>'
+                    : ''
+                }
+              </div>
+              <div class="muted" style="font-size:11.5px;">${escapeHtml(tr.detail)}</div>
+            </div>`
+          : ''
+      }
+
+      ${
+        cps.length > 0
+          ? `<div style="padding:10px;border-radius:10px;background:rgba(255,179,71,0.08);border:1px solid rgba(255,179,71,0.35);display:flex;flex-direction:column;gap:6px;">
+              <div style="font-size:12px;font-weight:700;color:var(--games);">Bản tải dở có thể tiếp tục (${cps.length})</div>
+              ${cps
+                .map(
+                  (c) => `
+                  <div class="row" style="font-size:12px;">
+                    <span style="flex:1;word-break:break-word;">${escapeHtml(c.title)} (${formatBytes(c.receivedBytes)} / ${formatBytes(c.sizeBytes)})</span>
+                    <button type="button" class="btn btn-sm" data-clear-cp="${escapeHtml(c.rootHash)}">Xóa tạm</button>
+                  </div>`
+                )
+                .join('')}
+              <div class="muted" style="font-size:11px;">Gửi lại tệp từ Desktop sẽ tự động tiếp tục từ phần đã lưu.</div>
+            </div>`
+          : ''
+      }
+
+      ${
+        paired.length > 0
+          ? `<div style="display:flex;flex-direction:column;gap:8px;">
+              <div class="eyebrow-muted">DESKTOP ĐÃ GHÉP ĐÔI</div>
+              ${paired
+                .map((d) => {
+                  const isActive = directSync.activeDesktop?.deviceId === d.deviceId && st === 'connected';
+                  return `
+                    <div style="padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--border);display:flex;flex-direction:column;gap:8px;">
+                      <div class="row">
+                        <div style="flex:1;">
+                          <div style="font-weight:700;font-size:13.5px;">${escapeHtml(d.desktopName)}</div>
+                          <div class="muted" style="font-size:11.5px;">ID: ${escapeHtml(d.deviceId)} · LAN: ${escapeHtml(d.lanIp || 'Tự động')}${d.lastConnectedAt ? ` · Lần cuối: ${new Date(d.lastConnectedAt).toLocaleTimeString()}` : ''}</div>
+                        </div>
+                      </div>
+                      <div class="row" style="gap:6px;flex-wrap:wrap;">
+                        ${
+                          isActive
+                            ? '<button type="button" class="btn btn-sm" id="btn-sync-disconnect">Ngắt kết nối</button>'
+                            : `<button type="button" class="btn btn-sm btn-video" data-sync-reconnect="${escapeHtml(d.deviceId)}">Kết nối lại</button>`
+                        }
+                        <button type="button" class="btn btn-sm btn-danger" data-sync-forget="${escapeHtml(d.deviceId)}">Quên thiết bị</button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>`
+          : ''
+      }
+
+      <div style="display:flex;flex-direction:column;gap:8px;padding-top:6px;border-top:1px solid var(--border);">
+        <div class="eyebrow-muted">GHÉP ĐÔI THIẾT BỊ MỚI</div>
+        <div class="muted" style="font-size:12px;">Mở mục <strong>Thiết bị (Devices)</strong> trên FlightOS Desktop, quét mã QR bằng Camera iPhone hoặc nhập mã 8 ký tự bên dưới:</div>
+        <div class="row" style="gap:8px;">
+          <input id="input-pair-code" class="input-box mono" placeholder="VD: AB12-CD34" style="flex:1;text-transform:uppercase;" autocomplete="off" />
+          <button type="button" class="btn btn-video" id="btn-pair-short-code">Ghép đôi</button>
+        </div>
+        <details style="font-size:12px;">
+          <summary class="muted" style="cursor:pointer;">Nhập chuỗi ghép đôi thủ công (khi không có QR)</summary>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+            <textarea id="input-pair-manual" class="input-box mono" rows="2" placeholder="Dán chuỗi ghép đôi hoặc URL #pair=... từ Desktop"></textarea>
+            <button type="button" class="btn btn-sm" id="btn-pair-manual">Xác nhận ghép đôi thủ công</button>
+          </div>
+        </details>
+      </div>
+
+      <div class="row" style="padding-top:6px;border-top:1px solid var(--border);flex-wrap:wrap;gap:8px;">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">
+          <input type="checkbox" id="chk-wake-lock" ${directSync.wakeLockEnabled ? 'checked' : ''} />
+          Giữ sáng màn hình khi truyền tệp lớn ${diag.wakeLockActive ? '(Đang bật)' : ''}
+        </label>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn btn-sm" id="btn-toggle-sync-diag">${showSyncDiag ? 'Ẩn chẩn đoán' : 'Chẩn đoán'}</button>
+          <button type="button" class="btn btn-sm" id="btn-toggle-offline-sdp">${showOfflineSdp ? 'Ẩn Offline SDP' : 'Offline SDP'}</button>
+        </div>
+      </div>
+
+      ${
+        showSyncDiag
+          ? `<div style="padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);font-size:11.5px;display:flex;flex-direction:column;gap:4px;">
+              <div><strong>Trạng thái:</strong> ${escapeHtml(diag.connectionState)} · <strong>ICE:</strong> ${escapeHtml(diag.iceState)}</div>
+              <div><strong>LAN STUN:</strong> <span class="mono">${escapeHtml(diag.localStun || '—')}</span></div>
+              <div><strong>Signaling (mã hóa AES-GCM):</strong> <span class="mono">${escapeHtml(diag.signalingBroker || 'Chưa kết nối')}</span></div>
+              <div><strong>Wake Lock:</strong> ${diag.wakeLockSupported ? (diag.wakeLockActive ? 'Đang giữ sáng' : 'Hỗ trợ') : 'Không hỗ trợ trên trình duyệt này'}</div>
+              ${diag.lifecycleNote ? `<div style="color:var(--games);">${escapeHtml(diag.lifecycleNote)}</div>` : ''}
+              ${diag.lastError ? `<div style="color:var(--fail);"><strong>Lỗi gần nhất:</strong> ${escapeHtml(diag.lastError)}</div>` : ''}
+              <div class="muted" style="margin-top:4px;">Lưu ý iOS: PWA cần giữ mở ở tiền cảnh khi truyền tệp lớn. Nếu khóa màn hình, tiến trình sẽ lưu điểm khôi phục để tiếp tục khi mở lại.</div>
+            </div>`
+          : ''
+      }
+
+      ${
+        showOfflineSdp && paired.length > 0
+          ? `<div style="padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);font-size:12px;display:flex;flex-direction:column;gap:8px;">
+              <div style="font-weight:700;">Chế độ Signaling 100% Offline (không cần Internet)</div>
+              <textarea id="input-offline-offer" class="input-box mono" rows="2" placeholder="Dán mã Offer từ Desktop vào đây..."></textarea>
+              <button type="button" class="btn btn-sm btn-video" id="btn-create-offline-answer">Tạo mã Answer</button>
+              ${
+                offlineAnswerOutput
+                  ? `<textarea readonly class="input-box mono" rows="2" id="output-offline-answer">${escapeHtml(offlineAnswerOutput)}</textarea>`
+                  : ''
+              }
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
 function renderImportTab(): string {
   const incomplete = videos.filter((v) => v.importState !== 'Ready');
   return `
     <div>
       <div class="eyebrow">THÊM VÀO MÁY</div>
-      <h1 class="page-title">Nhập video</h1>
+      <h1 class="page-title">Đồng bộ &amp; Nhập video</h1>
     </div>
 
+    ${renderDirectSyncSection()}
+
+    <div class="eyebrow-muted">NHẬP THỦ CÔNG TỪ ỨNG DỤNG TỆP (DỰ PHÒNG)</div>
     <div class="card card-dashed">
       <div style="color:var(--video)">${ICONS.importBig}</div>
       <div style="font-size:16px;font-weight:700;">Chọn video trong Tệp</div>
@@ -1176,15 +1392,16 @@ function renderApp(): void {
   const nav = document.getElementById('nav-mount');
   if (!root || !nav) return;
 
+  const syncBar = renderDirectSyncStatusBar();
   if (appMode === 'video') {
-    if (videoTab === 'library') root.innerHTML = renderVideoLibrary();
-    else if (videoTab === 'import') root.innerHTML = renderImportTab();
-    else if (videoTab === 'offline') root.innerHTML = renderOfflineReadinessTab();
-    else root.innerHTML = renderSettingsTab();
+    if (videoTab === 'library') root.innerHTML = syncBar + renderVideoLibrary();
+    else if (videoTab === 'import') root.innerHTML = syncBar + renderImportTab();
+    else if (videoTab === 'offline') root.innerHTML = syncBar + renderOfflineReadinessTab();
+    else root.innerHTML = syncBar + renderSettingsTab();
   } else {
-    if (gamesTab === 'flight') root.innerHTML = renderFlightClockTab();
-    else if (gamesTab === 'profile') root.innerHTML = renderProfileTab();
-    else root.innerHTML = renderGamesHomeOrLibrary();
+    if (gamesTab === 'flight') root.innerHTML = syncBar + renderFlightClockTab();
+    else if (gamesTab === 'profile') root.innerHTML = syncBar + renderProfileTab();
+    else root.innerHTML = syncBar + renderGamesHomeOrLibrary();
   }
 
   nav.innerHTML = renderBottomNav();
@@ -1198,6 +1415,86 @@ function bindScreenEvents(): void {
       appMode = btn.dataset.mode as AppMode;
       renderApp();
     });
+  });
+
+  // Direct Sync top pill & controls
+  document.getElementById('btn-sync-pill')?.addEventListener('click', () => {
+    appMode = 'video';
+    videoTab = 'import';
+    renderApp();
+  });
+  document.getElementById('btn-sync-cancel')?.addEventListener('click', () => {
+    void directSync.cancelActiveTransfer(true);
+  });
+  document.getElementById('btn-sync-disconnect')?.addEventListener('click', () => {
+    directSync.disconnect();
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-sync-reconnect]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = directSync.pairedDesktops.find((d) => d.deviceId === btn.dataset.syncReconnect);
+      if (target) void directSync.connectToDesktop(target, false);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-sync-forget]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.syncForget!;
+      if (!confirm('Quên Desktop này và xóa khóa ghép đôi khỏi thiết bị?')) return;
+      await directSync.forgetDesktop(id);
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>('[data-clear-cp]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void directSync.clearCheckpoint(btn.dataset.clearCp!);
+    });
+  });
+  document.getElementById('btn-pair-short-code')?.addEventListener('click', async () => {
+    const inp = document.getElementById('input-pair-code') as HTMLInputElement | null;
+    const code = inp?.value.trim() || '';
+    if (!code) return;
+    try {
+      showSyncToast('Đang tìm phiên ghép đôi từ Desktop...');
+      const bundle = await directSync.pairWithShortCode(code);
+      if (confirm(`Xác nhận ghép đôi với "${bundle.desktopName}" (LAN ${bundle.lanIp})?`)) {
+        await directSync.approveAndSavePairing(bundle);
+      }
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    }
+  });
+  document.getElementById('btn-pair-manual')?.addEventListener('click', async () => {
+    const ta = document.getElementById('input-pair-manual') as HTMLTextAreaElement | null;
+    const raw = ta?.value.trim() || '';
+    const bundle = directSync.parseManualPairPayload(raw);
+    if (!bundle) {
+      alert('Chuỗi ghép đôi không hợp lệ.');
+      return;
+    }
+    if (confirm(`Xác nhận ghép đôi với "${bundle.desktopName}"?`)) {
+      await directSync.approveAndSavePairing(bundle);
+    }
+  });
+  document.getElementById('chk-wake-lock')?.addEventListener('change', (e) => {
+    directSync.wakeLockEnabled = (e.target as HTMLInputElement).checked;
+  });
+  document.getElementById('btn-toggle-sync-diag')?.addEventListener('click', () => {
+    showSyncDiag = !showSyncDiag;
+    renderApp();
+  });
+  document.getElementById('btn-toggle-offline-sdp')?.addEventListener('click', () => {
+    showOfflineSdp = !showOfflineSdp;
+    renderApp();
+  });
+  document.getElementById('btn-create-offline-answer')?.addEventListener('click', async () => {
+    const ta = document.getElementById('input-offline-offer') as HTMLTextAreaElement | null;
+    const offerStr = ta?.value.trim() || '';
+    const desktop = directSync.pairedDesktops[0];
+    if (!offerStr || !desktop) return;
+    try {
+      offlineAnswerOutput = await directSync.createOfflineAnswer(desktop, offerStr);
+      renderApp();
+    } catch (err) {
+      alert(`Lỗi tạo Offline Answer: ${err instanceof Error ? err.message : String(err)}`);
+    }
   });
 
   // Bottom tabs
@@ -1687,7 +1984,34 @@ async function bootstrap(): Promise<void> {
   gameReadiness = await verifyInstalledGames();
   lastProbe = await runDiagnosticsProbe(metrics);
 
+  directSync = new DirectSyncClient({
+    onStateChange: () => {
+      if (!player.isOpen()) renderApp();
+    },
+    onLibraryUpdated: async () => {
+      videos = await listVideoRecords();
+      games = await listGameRecords();
+      await verifyOpfsReadability();
+      gameReadiness = await verifyInstalledGames();
+      if (!player.isOpen()) renderApp();
+    },
+    onConfirmAction: async (msg) => confirm(msg),
+    onToast: (msg) => showSyncToast(msg),
+  });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (window as any).__flightosSync = directSync;
+
+  const pendingPair = await directSync.init();
   renderApp();
+
+  if (pendingPair) {
+    appMode = 'video';
+    videoTab = 'import';
+    renderApp();
+    if (confirm(`Ghép đôi FlightOS với "${pendingPair.desktopName}" (LAN ${pendingPair.lanIp || 'local'})?`)) {
+      void directSync.approveAndSavePairing(pendingPair);
+    }
+  }
 
   // Refresh Flight Clock every 30s when viewing flight tab
   if (flightTickTimer) clearInterval(flightTickTimer);
