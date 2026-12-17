@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import html
+import ipaddress
+import mimetypes
+import re
+import secrets
+import socket
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+CHUNK_SIZE = 256 * 1024  # 256 KB streaming chunks for multi-GB files
+RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def detect_lan_ip() -> str:
+    """Best-effort detection of the laptop's local Wi-Fi/LAN IPv4 address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    try:
+        hostname = socket.gethostname()
+        for addr in socket.gethostbyname_ex(hostname)[2]:
+            if not addr.startswith("127."):
+                return addr
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def is_private_or_loopback(client_ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(client_ip)
+        return addr.is_private or addr.is_loopback or addr.is_link_local
+    except ValueError:
+        return False
+
+
+def safe_resolve_under(base_dir: Path, requested_name: str) -> Path | None:
+    """Prevent directory traversal: only allow direct files inside base_dir."""
+    if not requested_name or "/" in requested_name or "\\" in requested_name or ".." in requested_name:
+        return None
+    base_resolved = base_dir.resolve()
+    candidate = (base_resolved / requested_name).resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError:
+        return None
+    if not candidate.is_file():
+        return None
+    return candidate
+
+
+def parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None:
+    """
+    Parse a single HTTP Range header (`bytes=start-end`).
+    Returns (start, end) inclusive, or None if invalid/unsatisfiable.
+    """
+    if file_size <= 0:
+        return None
+    m = RANGE_RE.match(range_header.strip())
+    if not m:
+        return None
+    start_s, end_s = m.group(1), m.group(2)
+    if start_s == "" and end_s == "":
+        return None
+    if start_s == "":
+        # Suffix byte range: last N bytes
+        suffix = int(end_s)
+        if suffix <= 0:
+            return None
+        start = max(0, file_size - suffix)
+        end = file_size - 1
+        return (start, end)
+    start = int(start_s)
+    end = int(end_s) if end_s != "" else file_size - 1
+    if start >= file_size or start > end:
+        return None
+    end = min(end, file_size - 1)
+    return (start, end)
+
+
+def generate_qr_svg(data: str) -> str:
+    """Generate an inline SVG QR code using segno if installed, else clean fallback."""
+    try:
+        import io
+        import segno  # type: ignore
+
+        buf = io.BytesIO()
+        qr = segno.make(data, error="m")
+        qr.svg(buf, scale=5, border=2, dark="#f0f6fc", light="#0d1117")
+        return buf.getvalue().decode("utf-8")
+    except Exception:
+        return f'<div style="padding:12px;border:1px dashed #38bdf8;border-radius:8px;font-size:12px;">Install <code>segno</code> via SETUP_FLIGHTOS.bat for QR code.<br>URL: {html.escape(data)}</div>'
+
+
+class LocalTransferServer:
+    def __init__(self, videos_dir: Path, subtitles_dir: Path, port: int = 8766) -> None:
+        self.videos_dir = videos_dir.resolve()
+        self.subtitles_dir = subtitles_dir.resolve()
+        self.port = port
+        self.token = secrets.token_urlsafe(12)
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.active_transfers: dict[str, dict] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def running(self) -> bool:
+        return self._httpd is not None
+
+    def get_connection_url(self) -> str:
+        ip = detect_lan_ip()
+        return f"http://{ip}:{self.port}/?token={self.token}"
+
+    def start(self) -> str:
+        if self._httpd is not None:
+            return self.get_connection_url()
+
+        self.token = secrets.token_urlsafe(12)
+        parent = self
+
+        class TransferHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def _check_access(self) -> bool:
+                client_ip = self.client_address[0]
+                if not is_private_or_loopback(client_ip):
+                    self.send_error(HTTPStatus.FORBIDDEN, "Local network access only")
+                    return False
+                parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
+                supplied = (qs.get("token") or [""])[0] or self.headers.get("X-FlightOS-Token", "")
+                if not secrets.compare_digest(supplied, parent.token):
+                    self.send_error(HTTPStatus.UNAUTHORIZED, "Invalid or missing pairing token")
+                    return False
+                return True
+
+            def do_GET(self) -> None:  # noqa: N802
+                if not self._check_access():
+                    return
+                parsed = urlparse(self.path)
+                if parsed.path in {"/", ""}:
+                    self._serve_index()
+                    return
+                if parsed.path.startswith("/download/"):
+                    raw_name = unquote(parsed.path[len("/download/") :])
+                    target = safe_resolve_under(parent.videos_dir, raw_name)
+                    if not target:
+                        self.send_error(HTTPStatus.NOT_FOUND, "Video not found")
+                        return
+                    self._serve_file_with_ranges(target, download=True)
+                    return
+                if parsed.path.startswith("/subtitle/"):
+                    raw_name = unquote(parsed.path[len("/subtitle/") :])
+                    target = safe_resolve_under(parent.subtitles_dir, raw_name)
+                    if not target:
+                        self.send_error(HTTPStatus.NOT_FOUND, "Subtitle not found")
+                        return
+                    self._serve_file_with_ranges(target, download=True)
+                    return
+                self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+            def _serve_index(self) -> None:
+                files = sorted(
+                    [p for p in parent.videos_dir.iterdir() if p.is_file() and not p.name.startswith(".")],
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                rows = []
+                for f in files:
+                    size_mb = f.stat().st_size / (1024 * 1024)
+                    href = f"/download/{quote(f.name)}?token={quote(parent.token)}"
+                    rows.append(
+                        f"""
+                        <div class="item">
+                          <div class="meta">
+                            <div class="name">{html.escape(f.name)}</div>
+                            <div class="sub">{size_mb:.1f} MB</div>
+                          </div>
+                          <a class="btn" href="{href}" download>Download</a>
+                        </div>
+                        """
+                    )
+                body_items = "\n".join(rows) if rows else '<p class="muted">No videos in FlightOS Media/Videos yet.</p>'
+                page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>FlightOS Local Wi-Fi Transfer</title>
+<style>
+  body {{ margin:0; padding:18px; background:#000; color:#f0f6fc; font-family:-apple-system,BlinkMacSystemFont,sans-serif; }}
+  h1 {{ font-size:1.2rem; margin:0 0 6px; }}
+  .muted {{ color:#8b949e; font-size:0.86rem; margin:0 0 16px; }}
+  .item {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px; background:#0d1117; border:1px solid #262c36; border-radius:10px; margin-bottom:10px; }}
+  .meta {{ min-width:0; flex:1; }}
+  .name {{ font-weight:600; font-size:0.9rem; word-break:break-word; }}
+  .sub {{ font-size:0.78rem; color:#8b949e; margin-top:3px; }}
+  .btn {{ background:#38bdf8; color:#020617; text-decoration:none; font-weight:700; padding:9px 14px; border-radius:9px; font-size:0.85rem; white-space:nowrap; }}
+</style>
+</head>
+<body>
+  <h1>FlightOS Local Wi-Fi Transfer</h1>
+  <p class="muted">Tap Download to save videos into iPhone Files (Downloads), then import them into FlightOS Mobile.</p>
+  {body_items}
+</body>
+</html>"""
+                encoded = page.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def _serve_file_with_ranges(self, file_path: Path, download: bool) -> None:
+                file_size = file_path.stat().st_size
+                ctype, _ = mimetypes.guess_type(str(file_path))
+                if file_path.suffix.lower() == ".mp4":
+                    ctype = "video/mp4"
+                elif file_path.suffix.lower() == ".vtt":
+                    ctype = "text/vtt; charset=utf-8"
+                elif not ctype:
+                    ctype = "application/octet-stream"
+
+                range_hdr = self.headers.get("Range")
+                start = 0
+                end = file_size - 1
+                status = HTTPStatus.OK
+
+                if range_hdr:
+                    parsed_range = parse_byte_range(range_hdr, file_size)
+                    if parsed_range is None:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    start, end = parsed_range
+                    status = HTTPStatus.PARTIAL_CONTENT
+
+                content_len = (end - start + 1) if file_size > 0 else 0
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(content_len))
+                if status == HTTPStatus.PARTIAL_CONTENT:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                if download:
+                    safe_disp = file_path.name.replace('"', "")
+                    self.send_header("Content-Disposition", f'attachment; filename="{safe_disp}"')
+                self.end_headers()
+
+                transfer_id = f"{file_path.name}:{self.client_address[0]}"
+                sent = 0
+                try:
+                    with file_path.open("rb") as fh:
+                        fh.seek(start)
+                        remaining = content_len
+                        while remaining > 0:
+                            chunk = fh.read(min(CHUNK_SIZE, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            sent += len(chunk)
+                            remaining -= len(chunk)
+                            with parent._lock:
+                                parent.active_transfers[transfer_id] = {
+                                    "file": file_path.name,
+                                    "client": self.client_address[0],
+                                    "sentBytes": sent,
+                                    "totalBytes": content_len,
+                                }
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+                finally:
+                    with parent._lock:
+                        parent.active_transfers.pop(transfer_id, None)
+
+        self._httpd = ThreadingHTTPServer(("0.0.0.0", self.port), TransferHandler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self.get_connection_url()
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+            self._thread = None

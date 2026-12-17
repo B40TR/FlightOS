@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+from .config import DesktopConfig, default_config
+from .deps import detect_dependencies
+from .downloader import DownloadManager
+from .media import decide_preparation, execute_preparation, probe_media
+from .transfer import LocalTransferServer, generate_qr_svg, safe_resolve_under
+from .ui_html import render_dashboard_html
+
+
+def create_desktop_server(cfg: DesktopConfig) -> tuple[ThreadingHTTPServer, DownloadManager, LocalTransferServer]:
+    manager = DownloadManager(cfg)
+    transfer = LocalTransferServer(cfg.videos_dir, cfg.subtitles_dir, port=cfg.transfer_port)
+
+    class DesktopHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def _send_json(self, payload: dict | list, status: HTTPStatus = HTTPStatus.OK) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(body.decode("utf-8"))
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path in {"/", "/index.html"}:
+                html_bytes = render_dashboard_html(cfg).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_bytes)))
+                self.end_headers()
+                self.wfile.write(html_bytes)
+                return
+
+            if parsed.path == "/api/state":
+                deps = detect_dependencies()
+                videos = []
+                for p in sorted(cfg.videos_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+                    if not p.is_file() or p.name.startswith("."):
+                        continue
+                    meta_path = cfg.metadata_dir / f"{p.stem}.flightos.json"
+                    meta = {}
+                    if meta_path.exists():
+                        try:
+                            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        except Exception:
+                            meta = {}
+                    videos.append(
+                        {
+                            "fileName": p.name,
+                            "title": meta.get("title") or p.stem,
+                            "sizeBytes": p.stat().st_size,
+                            "prepResult": meta.get("prepResult") or "Local File",
+                            "addedAt": meta.get("addedAt") or p.stat().st_mtime,
+                        }
+                    )
+
+                transfer_url = transfer.get_connection_url() if transfer.running else None
+                self._send_json(
+                    {
+                        "mediaRoot": str(cfg.media_root),
+                        "deps": {k: vars(v) for k, v in deps.items()},
+                        "jobs": manager.list_jobs(),
+                        "library": videos,
+                        "transfer": {
+                            "running": transfer.running,
+                            "url": transfer_url,
+                            "qrSvg": generate_qr_svg(transfer_url) if transfer_url else "",
+                            "active": list(transfer.active_transfers.values()),
+                        },
+                    }
+                )
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            try:
+                data = self._read_json()
+            except Exception as exc:
+                self._send_json({"error": f"Invalid JSON: {exc}"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if parsed.path == "/api/download":
+                raw_urls = data.get("urls") or []
+                if isinstance(raw_urls, str):
+                    raw_urls = [line for line in raw_urls.splitlines() if line.strip()]
+                quality = data.get("quality") or "1080p"
+                mode = data.get("mode") or "max_compatibility"
+                try:
+                    jobs = manager.enqueue(raw_urls, quality=quality, compatibility_mode=mode)
+                    self._send_json({"queued": [j.to_dict() for j in jobs]})
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if parsed.path == "/api/job/cancel":
+                ok = manager.cancel_job(str(data.get("id") or ""))
+                self._send_json({"ok": ok})
+                return
+
+            if parsed.path == "/api/job/retry":
+                job = manager.retry_job(str(data.get("id") or ""))
+                self._send_json({"ok": job is not None})
+                return
+
+            if parsed.path == "/api/transfer/toggle":
+                if transfer.running:
+                    transfer.stop()
+                else:
+                    transfer.start()
+                url = transfer.get_connection_url() if transfer.running else None
+                self._send_json(
+                    {
+                        "running": transfer.running,
+                        "url": url,
+                        "qrSvg": generate_qr_svg(url) if url else "",
+                    }
+                )
+                return
+
+            if parsed.path == "/api/library/open-folder":
+                target = cfg.exports_dir if data.get("folder") == "exports" else cfg.videos_dir
+                try:
+                    if os.name == "nt":
+                        os.startfile(str(target))  # type: ignore[attr-defined]
+                    else:
+                        subprocess.Popen(["xdg-open", str(target)])
+                    self._send_json({"ok": True, "path": str(target)})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            if parsed.path == "/api/library/export-usb":
+                names = data.get("files") or []
+                exported: list[str] = []
+                for name in names:
+                    src = safe_resolve_under(cfg.videos_dir, str(name))
+                    if not src:
+                        continue
+                    dest = cfg.exports_dir / src.name
+                    if not dest.exists() or dest.stat().st_size != src.stat().st_size:
+                        shutil.copy2(src, dest)
+                    # Also copy matching .vtt subtitles if any
+                    for sub in cfg.subtitles_dir.glob(f"{src.stem}*.vtt"):
+                        sub_dest = cfg.exports_dir / sub.name
+                        if not sub_dest.exists():
+                            shutil.copy2(sub, sub_dest)
+                    exported.append(src.name)
+                self._send_json({"exported": exported, "exportsDir": str(cfg.exports_dir)})
+                return
+
+            if parsed.path == "/api/library/prepare":
+                name = str(data.get("fileName") or "")
+                mode = data.get("mode") or "max_compatibility"
+                src = safe_resolve_under(cfg.videos_dir, name)
+                if not src:
+                    self._send_json({"error": "File not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                deps = detect_dependencies()
+                if not deps["ffprobe"].path or not deps["ffmpeg"].path:
+                    self._send_json({"error": "FFmpeg/FFprobe not installed"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    info = probe_media(src, deps["ffprobe"].path)
+                    decision = decide_preparation(info, mode)
+                    out_file = src
+                    if decision.needs_ffmpeg:
+                        dest = cfg.videos_dir / f"{src.stem}_iphone{decision.output_ext}"
+                        out_file = execute_preparation(src, dest, decision, deps["ffmpeg"].path)
+                    self._send_json(
+                        {
+                            "action": decision.action,
+                            "reason": decision.reason,
+                            "outputFile": out_file.name,
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+
+            if parsed.path == "/api/library/delete":
+                name = str(data.get("fileName") or "")
+                src = safe_resolve_under(cfg.videos_dir, name)
+                if not src:
+                    self._send_json({"error": "File not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                src.unlink(missing_ok=True)
+                self._send_json({"ok": True})
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+    httpd = ThreadingHTTPServer((cfg.desktop_host, cfg.desktop_port), DesktopHandler)
+    return httpd, manager, transfer
+
+
+def main() -> None:
+    cfg = default_config()
+    httpd, _, transfer = create_desktop_server(cfg)
+    url = f"http://{cfg.desktop_host}:{cfg.desktop_port}/"
+    print(f"FlightOS Desktop running at {url}")
+    print(f"Media library folder: {cfg.media_root}")
+    if "--no-browser" not in sys.argv:
+        webbrowser.open(url)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down FlightOS Desktop...")
+    finally:
+        transfer.stop()
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

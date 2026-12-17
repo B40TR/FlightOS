@@ -1,0 +1,45 @@
+# Dependencies
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Build outputs
+dist/
+build/
+
+# Personal media & local data — NEVER commit
+FlightOS Media/
+*.mp4
+*.m4v
+*.mov
+*.mkv
+*.webm
+*.avi
+*.m2ts
+*.mp3
+*.m4a
+*.aac
+*.opus
+*.srt
+*.vtt
+*.ass
+*.ssa
+*.db
+*.sqlite
+*.sqlite3
+
+# Secrets & local config
+.env
+.env.local
+*.pem
+*.key
+cookies.txt
+*.cookies
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+*.log
