@@ -1,5 +1,5 @@
 /* FlightOS Service Worker — Offline Application Shell + Virtual Game Filesystem (OPFS) */
-const CACHE_NAME = "flightos-shell-v0.1.0-mxr1bs2c";
+const CACHE_NAME = "flightos-shell-v0.1.0-mxr31n0k";
 const PRECACHE_ASSETS = [
   "./",
   "./assets/be-vietnam-pro-latin-400-normal-PpnXBOrz.woff2",
@@ -27,8 +27,8 @@ const PRECACHE_ASSETS = [
   "./assets/be-vietnam-pro-vietnamese-800-normal-CA0HL1e4.woff",
   "./assets/be-vietnam-pro-vietnamese-800-normal-D4LFh2W4.woff2",
   "./assets/game-opfs-worker-BJnKfehC.js",
+  "./assets/index-CEzfgCTv.js",
   "./assets/index-Di7cz-cR.css",
-  "./assets/index-_C5aMtal.js",
   "./assets/jetbrains-mono-cyrillic-500-normal-DJqRU3vO.woff",
   "./assets/jetbrains-mono-cyrillic-500-normal-DmUKJPL_.woff2",
   "./assets/jetbrains-mono-cyrillic-700-normal-BWTpRfYl.woff2",
@@ -47,7 +47,7 @@ const PRECACHE_ASSETS = [
   "./assets/jetbrains-mono-latin-ext-700-normal-CxPITLHs.woff",
   "./assets/jetbrains-mono-vietnamese-500-normal-DNRqzVM1.woff",
   "./assets/jetbrains-mono-vietnamese-700-normal-BDLVIk2r.woff",
-  "./assets/opfs-worker-DxGTv2Af.js",
+  "./assets/opfs-worker-DPVHMoTH.js",
   "./icons/icon-180.png",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
